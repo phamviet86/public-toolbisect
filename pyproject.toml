@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "toolbisect"
+version = "0.1.0"
+description = "Find which tool schemas make an LLM tool catalog fail, and shrink each to the smallest schema that still fails."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "phamviet86" }]
+keywords = ["mcp", "json-schema", "llm", "tools", "delta-debugging", "bisect"]
+classifiers = [
+  "Environment :: Console",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Topic :: Software Development :: Debuggers",
+]
+dependencies = []
+
+[project.urls]
+Repository = "https://github.com/phamviet86/public-toolbisect"
+
+[project.scripts]
+toolbisect = "toolbisect.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
