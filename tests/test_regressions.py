@@ -187,13 +187,13 @@ class Diagnosis(unittest.TestCase):
 
     def test_limit_on_one_tool_is_not_called_a_size_limit(self):
         def fn(t, _):
-            if len(t) == 2:
+            if 2 <= len(t) <= 4:
                 return 125
             names = {x["name"] for x in t}
-            return {"t0", "t1"} <= names or any(len(json.dumps(x, separators=(",", ":"))) > 307 for x in t)
-        tools = [tool(f"t{i}", {"type": "object", "description": "d" * 200}) for i in range(3)]
-        _, found = search(tools, fn)
-        self.assertNotIn("size-limit", [c["kind"] for c in found.combinations])
+            return {"t0", "t1"} <= names or any(len(json.dumps(x, separators=(",", ":"))) > 180 for x in t)
+        tools = [tool(f"t{i}", {"type": "object", "description": "d" * 90}) for i in range(5)]
+        _, found = search(tools, fn)  # one probe padded to the size of five tools breaks the limit on one tool
+        self.assertEqual([c["kind"] for c in found.combinations], ["ambiguous-limit"])
 
     def test_undecided_probes_are_not_called_accepted(self):
         def fn(t, _):
