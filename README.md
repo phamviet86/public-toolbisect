@@ -1,6 +1,6 @@
 # toolbisect
 
-Find which tools make an LLM tool catalog fail, and shrink each one to the smallest schema that still fails.
+Find which tools make an LLM tool catalog fail, and shrink each one to a minimal schema that still fails.
 
 AI agents receive their tools as a list of JSON Schemas: an MCP `tools/list` result, or the `tools` array of a provider's API. One schema that a provider, gateway or client does not like can make the whole request fail with an error that names no tool, or make every tool disappear without an error. People then remove tools by hand until it works:
 
@@ -21,7 +21,7 @@ $ toolbisect run examples/demo_catalog.json -q -- python3 examples/demo_gateway.
 
 Culprit 1: list_commit_037  (/tools/37)
   error: 400 A parameter specified in the request is not valid
-  reduced from 424 to 78 bytes (1-minimal):
+  reduced from 424 to 78 bytes (1-minimal: no single step makes it smaller and still failing):
     {
       "name": "a",
       "inputSchema": {
@@ -76,8 +76,8 @@ pip install git+https://github.com/phamviet86/public-toolbisect
 | File | Content |
 | --- | --- |
 | `result.json` | everything below as data (also printed with `--json`) |
-| `culprit-N.json`, `combination-N.json` | minimal catalogs, in the shape of your input, with real values |
-| `clean.json` | your catalog without the findings, when that was accepted |
+| `culprit-N.json`, `combination-N.json` | minimal catalogs, in the shape of your input, with real values, byte for byte as tested |
+| `clean.json` | your catalog without the findings, byte for byte as tested, when that was accepted |
 | `report.md` | a redacted bug report |
 
 Accepted inputs: an MCP `tools/list` result (with or without the JSON-RPC envelope), a list of MCP tools, OpenAI tools for Chat Completions or Responses, Anthropic tools, a list of `{name, parameters}`, a list of bare schemas, or a request body with a `tools` array. Candidates keep the same shape and any other fields.
@@ -95,7 +95,7 @@ Useful options of `run` (all: `toolbisect run --help`):
 | `--no-reduce` | only find the culprits |
 | `--anonymize-names` | replace names in `report.md` where the failure survives it |
 
-Results are cached in `.toolbisect/`. To resume a run that hit its budget, run the same command again: cached runs are free. The cache key covers the candidate, the command and the content of files the command names, but not files those import, environment variables or the remote service. Use `--no-cache` when one of these has changed.
+Results are cached in `.toolbisect/`. To resume a run that hit its budget, run the same command again: cached runs are free. The cache key covers the candidate, the command, `--expect` and the content of files the command names, but not files those import, environment variables or the remote service. Use `--no-cache` when one of these has changed. Only accepted and rejected runs are kept; undecided runs and other errors are run again.
 
 Exit codes: 0 finished, 2 bad input, 3 failure not reproduced, 4 incomplete, 130 interrupted.
 
@@ -106,6 +106,8 @@ The command gets the path of a candidate catalog in place of `{file}`. No shell 
 - Exit 0: the catalog is accepted.
 - Exit 125: undecided, for example a rate limit or a network error. Never report these as a rejection.
 - Any other code: rejected. Print the error, so that `--expect` can match it.
+
+The verdict must depend on the catalog alone. A command that runs into the timeout, or prints more than 100 MB, is stopped and undecided.
 
 Ready scripts in [`examples/`](examples):
 
@@ -137,9 +139,13 @@ toolbisect run tools.json -- python3 examples/silent_drop.py {file} \
 
 **Stage 1 finds every culprit.** It checks that the full catalog fails and that an empty catalog, a plain probe tool or a single tool passes. Then it halves the failing set until one tool is left, runs that tool alone to confirm it, sets it aside and repeats until the rest is accepted. When each failure is caused by one tool and no run is undecided, this takes at most `k * (ceil(log2 n) + 3) + 3` calls for `k` culprits among `n` tools.
 
-When the last tool passes on its own, no single tool is to blame. toolbisect then tests for duplicate names, a limit on the number of tools, a limit on the total size, and a conflict between a few tools. It confirms the first three with renamed or plain probe tools and reports the cause instead of a guilty tool.
+When the last tool passes on its own, no single tool is to blame. toolbisect then tests for duplicate names, a limit on the number of tools, a limit on the total size, and a conflict between a few tools. It names a cause only after a run that rules out the others: renamed tools for a duplicate name, fewer but larger probe tools for a count limit, probe tools of two sizes for a size limit. When the runs cannot tell a conflict from a limit, the report says so (`ambiguous-limit`).
 
-**Stage 2 shrinks each culprit.** It removes properties, `required` entries, keywords, and `enum` and combiner members, replaces a schema with one of its subschemas, inlines or removes `$defs`, and shortens strings and names. `required` and `$ref` are kept valid at each step. The result is 1-minimal: none of these single steps, applied to the final schema, still fails. It is not always the smallest possible schema.
+For conflicts, one tool of each is set aside, and the search then puts it back to look for further conflicts with it.
+
+An undecided run never clears or blames a tool and never supports a statement. A result that depends on one is reported as incomplete or not proven minimal.
+
+**Stage 2 shrinks each culprit.** It removes properties, `required` entries, keywords, and `enum` and combiner members, replaces a schema with one of its subschemas, inlines or removes `$defs`, and shortens strings and names. `required` and local `$ref` are kept valid at each step, and each step must make the tool smaller or remove a `$ref`, so the reduction always ends. The result is 1-minimal: none of these single steps, applied to the final schema, still fails. It is not always the smallest possible schema.
 
 By default the reducer avoids steps that can cause a *different* failure in a strict validator: it does not remove `type`, the `items` of an array or the `properties` of an object, and it does not empty an `enum` or `anyOf`. So a `type` in the result is not proof that the `type` matters. `--aggressive` lifts the first three rules; use it with `--expect`.
 
@@ -147,9 +153,9 @@ Calls measured on seeded random catalogs of 200 tools, 60 catalogs per row (`pyt
 
 | Culprits | Calls to find them: fewest / median / most | Bound | Calls to shrink them: fewest / median / most |
 | --- | --- | --- | --- |
-| 1 | 10 / 11 / 12 | 14 | 3 / 20 / 68 |
-| 2 | 17 / 20 / 23 | 25 | 5 / 39 / 106 |
-| 3 | 24 / 29 / 33 | 36 | 7 / 65 / 127 |
+| 1 | 10 / 11 / 12 | 14 | 4 / 20 / 68 |
+| 2 | 17 / 20 / 23 | 25 | 6 / 39 / 106 |
+| 3 | 24 / 29 / 33 | 36 | 8 / 65 / 127 |
 | 6 | 48 / 57 / 62 | 69 | 52 / 134 / 206 |
 
 The same script measures drift. With an unhelpful error and a strict fake validator, 0 of 600 default reductions ended on another failure than the planted one; with `--aggressive`, 497 of 600 did. Real schemas and validators differ, so expect other numbers.
@@ -157,20 +163,22 @@ The same script measures drift. With an unhelpful error and a strict fake valida
 ## Limits
 
 - The search assumes that adding tools never repairs a failure. If it does, culprits can be missed.
-- If several errors exist and `--expect` selects one, tools with another error are listed as undecided and the exit code is 4.
+- If several errors exist and `--expect` selects one, tools with another error are listed separately and the exit code is 4.
+- Conflicts between tools: the search looks for more than one, but does not prove that there are no others. The tools it sets aside are enough for the rest to be accepted.
 - When a count or size limit is found, the other tools are checked in groups that fit the limit. A conflict between two tools in different groups is then missed.
-- A size limit is given as a range, measured on the `tools` array as compact JSON.
-- Without `--expect` the reducer can still move to a different failure. Compare the error of the minimal catalog with the original one.
+- A size limit is given as a range, measured on the `tools` array as compact JSON. With few or very small tools it often cannot be told apart from a count limit or a conflict, and is reported as `ambiguous-limit`.
+- A provider can count tools or bytes in a way that probe tools do not trigger. Such limits are also reported as ambiguous.
+- Without `--expect` the reducer can still move to a different failure. The report warns when the error text changed; compare the two.
 - Numbers, `pattern`, `format` and boolean values are kept or removed, never simplified. `$dynamicRef`, `$anchor` and `$id` are treated as ordinary keywords, so references that depend on them can break.
 - One command runs at a time; there is no parallel mode.
-- `fetch` supports stdio servers only. Gemini `functionDeclarations` are not recognized.
+- `fetch` supports stdio servers only, and stops at 32 MiB per message or 128 MiB in total. Gemini `functionDeclarations` are not recognized.
 - Tested on Linux with Python 3.10 and 3.13. macOS and Windows are untested.
 
 ## Privacy
 
 toolbisect itself sends nothing anywhere. Your test command may.
 
-`report.md` replaces descriptions, titles, defaults, examples, `enum` and `const` values and unknown keywords with placeholders, and says whether the redacted schema was seen to fail. **Tool and property names, `$defs` names, `pattern`, `format`, `$ref` and numeric limits stay visible**, and so do names inside `required`. Read it before you share it. The error text is left out unless you pass `--include-output`.
+`report.md` copies only known schema keywords. It replaces descriptions, titles, defaults, examples, `enum` and `const` values, and the names and values of unknown keywords and fields with placeholders, at any depth. It also gives the verdict on the redacted form: rejected, accepted, another error, undecided or not tested. **Tool and property names (also in `required`), `$defs` names, `pattern` and `patternProperties`, `format`, anchors, local `$ref` and numeric limits stay visible.** With `--anonymize-names`, a name is shown only when a run proved that the failure needs the names of that finding; `patternProperties` stay visible. Read it before you share it. The error text is left out unless you pass `--include-output`.
 
 The terminal output, `result.json`, the minimal catalogs, `clean.json` and the cache in `.toolbisect/` are **not** redacted. The cache holds the output of your command.
 

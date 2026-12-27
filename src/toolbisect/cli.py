@@ -26,7 +26,7 @@ EPILOG = """exit codes: 0 search finished, 2 bad input or usage, 3 the failure w
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="toolbisect", epilog=EPILOG, formatter_class=argparse.RawDescriptionHelpFormatter,
-        description="Find which tool schemas make a tool catalog fail, and shrink each to the smallest "
+        description="Find which tool schemas make a tool catalog fail, and shrink each to a minimal "
                     "schema that still fails.")
     parser.add_argument("--version", action="version", version=f"toolbisect {__version__}")
     commands = parser.add_subparsers(dest="action", required=True)
@@ -161,21 +161,34 @@ def _result(options, catalog, oracle, found, reducers, stopped) -> dict:
         culprits.append({**member(catalog, index), "output": found.outputs[index],
                          **_details(options, catalog, oracle, reducers.get((0, n)), [index], stopped)})
     for n, item in enumerate(found.combinations):
-        rest = {k: v for k, v in item.items() if k != "removed"}
-        combinations.append({**rest, "members": [member(catalog, i) for i in item["tools"]],
+        combinations.append({**item, "set_aside": [member(catalog, i) for i in item["set_aside"]],
+                             "members": [member(catalog, i) for i in item["tools"]],
                              **_details(options, catalog, oracle, reducers.get((1, n)), item["tools"], stopped)})
-    return {"toolbisect": __version__, "complete": found.complete and stopped is None, "stopped": stopped,
+    notes = []
+    kinds = {c["kind"] for c in found.combinations}
+    if kinds & {"interaction", "unexplained", "ambiguous-limit"}:
+        notes.append(("The tools that are left after setting the named ones aside were accepted together. "
+                      if found.clean else "") +
+                     "Other combinations of tools may fail too; the search does not rule that out.")
+    if kinds & {"count-limit", "size-limit", "ambiguous-limit"}:
+        notes.append("Tools were checked in groups that stay inside the limit, so a conflict between tools of "
+                     "different groups would be missed.")
+    if not oracle.cacheable:
+        notes.append("A file named in the command could not be read, so nothing was cached.")
+    return {"toolbisect": __version__, "notes": notes, "complete": found.complete and stopped is None,
+            "stopped": stopped,
             "tools": len(catalog.tools), "shapes": catalog.kinds, "calls": oracle.calls, "cached": oracle.cached,
-            "undecided": oracle.undecided, "timeouts": oracle.timeouts, "unstable": oracle.unstable,
+            "undecided": oracle.undecided, "other_errors": oracle.other_errors,
+            "timeouts": oracle.timeouts, "unstable": oracle.unstable,
             "accepted_baseline": found.baseline, "anonymize_names": options.anonymize_names,
             "culprits": culprits, "combinations": combinations,
-            "unresolved": [member(catalog, i) for i in found.unresolved],
+            "unresolved": [{**member(catalog, i), "verdict": v} for i, v in found.unresolved.items()],
             "clean_tools": None if found.clean is None else len(found.clean)}
 
 
 def _details(options, catalog, oracle, reducer, indexes, stopped) -> dict:
     if reducer is None:
-        return {"reduced": None, "minimal": False, "empty_schema": False}
+        return {"reduced": None, "minimal": False, "undecided_steps": 0, "reduced_output": "", "missing": False}
     details = reduction(catalog, reducer, indexes)
     if options.out:
         if stopped == "interrupted":
@@ -192,12 +205,17 @@ def _write(options, catalog, result, found) -> None:
             handle.write(value if isinstance(value, str)
                          else json.dumps(value, ensure_ascii=False, indent=2) + "\n")
 
+    def save_catalog(name: str, tools: list) -> None:
+        # The exact bytes that were tested: other white space could cross a size limit.
+        with open(os.path.join(options.out, name), "wb") as handle:
+            handle.write(catalog.encode(tools))
+
     save("result.json", result)
     save("report.md", markdown(result, options.include_output))
     for kind in ("culprits", "combinations"):
         for number, item in enumerate(result[kind], 1):
             if item["reduced"]:
-                save(f"{kind[:-1]}-{number}.json", catalog.with_tools(item["reduced"]))
+                save_catalog(f"{kind[:-1]}-{number}.json", item["reduced"])
     if found.clean is not None:
-        save("clean.json", catalog.with_tools([catalog.tools[i] for i in found.clean]))
+        save_catalog("clean.json", [catalog.tools[i] for i in found.clean])
     print(f"toolbisect: wrote {options.out}", file=sys.stderr)

@@ -26,9 +26,11 @@ Use it when the failure goes away without tools and the error does not say which
 
 ## Reading the result
 
-- `culprits`: tools that fail alone. `reduced` is the smallest form found; `remaining[].original` is the JSON Pointer in the input catalog.
-- `combinations`: failures no single tool causes: `duplicate-name`, `count-limit`, `size-limit`, `size-like` (unconfirmed), `interaction`, `unexplained`. Do not blame one tool for these.
-- `empty_schema: true`: something is missing, often the root `"type": "object"`.
+- `culprits`: tools that fail alone. `reduced` is a minimal form, not always the smallest possible; `remaining[].original` is the JSON Pointer in the input catalog.
+- `combinations`: failures no single tool causes: `duplicate-name`, `count-limit`, `size-limit`, `ambiguous-limit` (a conflict or a limit, not separated), `interaction` (a conflict; limits ruled out), `unexplained`. Do not blame one tool for these.
+- `missing: true`: something is missing, often the root `"type": "object"`.
+- `reduced_output` differs from `output`: the error changed while shrinking. Check that it is the same failure.
+- `notes`: limits of this result. Pass them on.
 - `minimal: false` or `complete: false`: say so when you report the result.
 - A `type`, `items` or `properties` left in the reduced schema may be there only because the reducer does not remove it by default.
 - Run the test command on `result/culprit-1.json` and compare the error with the original one before you state a cause.

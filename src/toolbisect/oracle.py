@@ -13,7 +13,9 @@ import tempfile
 import time
 
 ACCEPT, REJECT, UNDECIDED = "accepted", "rejected", "undecided"
-OUTPUT_LIMIT = 64 * 1024
+OTHER = "rejected with another error"  # only with --expect: neither accepted nor the failure looked for
+OUTPUT_LIMIT = 64 * 1024          # kept for the report, at each end
+OUTPUT_CAP = 100 * 1024 * 1024    # a command that prints more is stopped
 
 
 class BudgetExhausted(Exception):
@@ -47,8 +49,11 @@ def _exited(process: subprocess.Popen) -> bool:
     return process.poll() is not None
 
 
-def execute(argv: list[str], timeout: float | None) -> dict:
-    """Run argv; output goes to files, so a leftover child cannot hold a pipe open."""
+def execute(argv: list[str], timeout: float | None, expect: re.Pattern | None = None) -> dict:
+    """Run argv; output goes to a file, so a leftover child cannot hold a pipe open.
+
+    `expect` is matched here, on the whole output: the output that is returned may be shortened.
+    """
     with tempfile.TemporaryFile() as sink:
         try:
             process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=sink, stderr=sink,
@@ -56,11 +61,14 @@ def execute(argv: list[str], timeout: float | None) -> dict:
         except OSError as error:
             raise CommandError(f"cannot start the test command: {error}") from error
         deadline = None if timeout is None else time.monotonic() + timeout
-        timed_out, pause = False, 0.001
+        timed_out, flooded, pause = False, False, 0.001
         try:
             while not _exited(process):
                 if deadline is not None and time.monotonic() > deadline:
                     timed_out = True
+                    break
+                if os.fstat(sink.fileno()).st_size > OUTPUT_CAP:
+                    flooded = True
                     break
                 time.sleep(pause)
                 pause = min(pause * 1.5, 0.05)
@@ -68,6 +76,11 @@ def execute(argv: list[str], timeout: float | None) -> dict:
             kill_group(process)
             process.wait()
         size = sink.seek(0, os.SEEK_END)
+        flooded = flooded or size > OUTPUT_CAP
+        matched = None
+        if expect is not None and not timed_out and not flooded:
+            sink.seek(0)
+            matched = bool(expect.search(sink.read().decode("utf-8", "replace")))
         sink.seek(0)
         if size <= 2 * OUTPUT_LIMIT:
             data = sink.read()
@@ -75,8 +88,8 @@ def execute(argv: list[str], timeout: float | None) -> dict:
             data = sink.read(OUTPUT_LIMIT) + b"\n[...]\n"
             sink.seek(size - OUTPUT_LIMIT)
             data += sink.read()
-    return {"code": None if timed_out else process.returncode, "timeout": timed_out,
-            "output": data.decode("utf-8", "replace")}
+    return {"code": None if timed_out or flooded else process.returncode, "timeout": timed_out,
+            "matched": matched, "output": data.decode("utf-8", "replace")}
 
 
 class Oracle:
@@ -101,27 +114,35 @@ class Oracle:
         self.calls = 0          # commands really run
         self.cached = 0         # commands answered from the cache
         self.undecided = 0
+        self.other_errors = 0
         self.timeouts = 0
         self.unstable = 0       # candidates whose repeats disagreed
         self.last_output = ""
         self.memory: dict[bytes, tuple[str, str]] = {}
         self.runs: dict[str, dict] = {}
         self.cache_file = None
-        self.salt = self._salt()
-        if cache_dir:
+        self.cacheable = True
+        self.salt = self._salt(expect)
+        if cache_dir and self.cacheable:
             self._open_cache(cache_dir)
 
-    def _salt(self) -> bytes:
+    def _salt(self, expect: str | None) -> bytes:
         """The command, plus the content of any file it names, so an edited script is a new test."""
-        digest = hashlib.sha256()
+        digest = hashlib.sha256(json.dumps(["2", expect]).encode())
         for part in self.command:
             digest.update(part.encode("utf-8", "surrogateescape") + b"\0")
             try:
-                if os.path.isfile(part) and os.path.getsize(part) < 1 << 20:
-                    with open(part, "rb") as handle:
-                        digest.update(hashlib.sha256(handle.read()).digest())
-            except (OSError, ValueError):
-                pass
+                if not os.path.isfile(part):
+                    continue
+                content = hashlib.sha256()
+                with open(part, "rb") as handle:
+                    while block := handle.read(1 << 20):
+                        content.update(block)
+                digest.update(content.digest())
+            except ValueError:
+                continue
+            except OSError:
+                self.cacheable = False  # it cannot be read, so a change would go unnoticed
         return digest.digest()
 
     def _open_cache(self, directory: str) -> None:
@@ -151,13 +172,13 @@ class Oracle:
             self.cache_file = None
 
     def _classify(self, run: dict) -> str:
-        if run["timeout"] or run["code"] in self.skip_codes:
+        if run["code"] is None or run["code"] in self.skip_codes:
             return UNDECIDED
         rejected = (run["code"] == 0) if self.invert else (run["code"] != 0)
         if not rejected:
             return ACCEPT
-        if self.expect and not self.expect.search(run["output"]):
-            return UNDECIDED  # it failed, but not with the error being looked for
+        if self.expect and not run["matched"]:
+            return OTHER
         return REJECT
 
     def _run_once(self, payload: bytes, attempt: int) -> dict:
@@ -172,10 +193,11 @@ class Oracle:
             with open(path, "wb") as handle:
                 handle.write(payload)
             self.calls += 1
-            run = execute([part.replace("{file}", path) for part in self.command], self.timeout)
+            run = execute([part.replace("{file}", path) for part in self.command], self.timeout,
+                          self.expect)
         if run["timeout"]:
             self.timeouts += 1
-        elif run["code"] not in self.skip_codes:  # undecided runs may be temporary: do not keep them
+        if self._classify(run) in (ACCEPT, REJECT):  # anything else may be temporary: do not keep it
             self.runs[key] = run
             if self.cache_file:
                 self.cache_file.write(json.dumps({"key": key, "run": run}) + "\n")
@@ -191,6 +213,8 @@ class Oracle:
         verdict, output = self._vote(payload)
         if verdict == UNDECIDED:
             self.undecided += 1
+        elif verdict == OTHER:
+            self.other_errors += 1
         self.memory[digest] = (verdict, output)
         self.last_output = output
         budget = "" if self.max_calls is None else f"/{self.max_calls}"
@@ -198,7 +222,7 @@ class Oracle:
         return verdict
 
     def _vote(self, payload: bytes) -> tuple[str, str]:
-        counts = {ACCEPT: 0, REJECT: 0, UNDECIDED: 0}
+        counts = {ACCEPT: 0, REJECT: 0, OTHER: 0, UNDECIDED: 0}
         outputs: dict[str, str] = {}
         for attempt in range(self.repeat):
             run = self._run_once(payload, attempt)
@@ -213,10 +237,10 @@ class Oracle:
                 break
         if sum(1 for n in counts.values() if n) > 1:
             self.unstable += 1
-        if self.repeat_rule == "any":
-            winner = REJECT if counts[REJECT] else ACCEPT if counts[ACCEPT] else UNDECIDED
-        elif self.repeat_rule == "all":
-            winner = ACCEPT if counts[ACCEPT] else UNDECIDED if counts[UNDECIDED] else REJECT
+        seen = [v for v, n in counts.items() if n]
+        if self.repeat_rule != "majority":
+            deciding = REJECT if self.repeat_rule == "any" else ACCEPT
+            winner = deciding if counts[deciding] else seen[0] if len(seen) == 1 else UNDECIDED
         else:
             winner = next((v for v, n in counts.items() if n * 2 > self.repeat), UNDECIDED)
         return winner, outputs.get(winner, next(iter(outputs.values()), ""))

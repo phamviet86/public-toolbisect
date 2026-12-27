@@ -3,6 +3,10 @@
 A coarse phase removes many members at a time. A fine phase then tries every single operation of
 `single_operations` until a full pass changes nothing, which is what "1-minimal" means here.
 
+Every accepted step lowers `measure`: fewer `$ref`, or as many and fewer bytes, or the same size
+and an earlier text. No step grows a tool beyond its starting size. So the reduction always ends,
+also when every verdict comes from the cache.
+
 Guards: a strict validator can also reject what a careless reducer creates, and then the reducer
 would drift to another failure. Unless `aggressive` is set, no operation removes a `type`, removes
 `items` from an array, removes `properties` from an object (it is emptied instead) or puts an
@@ -14,8 +18,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Callable
 
-from .catalog import body_path, schema_path, tool_kind, tool_name
-from .oracle import REJECT
+from .catalog import body_path, dumps, make_tool, schema_path, tool_kind, tool_name
+from .oracle import ACCEPT, REJECT, UNDECIDED
 from .schema import DEFS, LISTS, MAPS, SINGLE, Doc, Invalid, at, children, pointer, refs, resolve, walk
 
 TEXT_KEYS = ("description", "title", "$comment")
@@ -37,6 +41,16 @@ def stub(kind) -> dict:
     if kind == "array":
         return {"type": "array", "items": {"type": "string"}}
     return {"type": kind if isinstance(kind, str) else "string"}
+
+
+def measure(tools: list) -> tuple[int, int, bytes]:
+    """What every step of the reduction must lower."""
+    def count(value) -> int:
+        if isinstance(value, dict):
+            return isinstance(value.get("$ref"), str) + sum(map(count, value.values()))
+        return sum(map(count, value)) if isinstance(value, list) else 0
+    text = dumps(tools)
+    return count(tools), len(text), text
 
 
 def cuts(text: str):
@@ -110,7 +124,8 @@ def rename_key(holder: dict, old: str, new: str) -> None:
 
 
 def rename_property(node: dict, old: str, new: str) -> None:
-    rename_key(node["properties"], old, new)
+    if isinstance(node.get("properties"), dict):
+        rename_key(node["properties"], old, new)
     lists = [node.get("required")]
     for keyword in ("dependentRequired", "dependentSchemas", "dependencies"):
         rules = node.get(keyword)
@@ -130,18 +145,29 @@ class Reducer:
         self.doc = Doc(tools, origins)
         self.label = label
         self.minimal = False
+        self.undecided_steps = 0  # single steps on the final tools whose run was undecided
+        self.missing = False      # a plain schema in place of the empty one is accepted
         self.output = ""
+        self.limit = len(dumps(self.doc.tools))
 
     # -- acceptance -------------------------------------------------------
 
-    def attempt(self, operation: Operation) -> bool:
+    def candidate(self, operation: Operation) -> Doc | None:
+        """The tools after an operation, or None when it does not apply or makes nothing smaller."""
         try:
             candidate = self.doc.edit(operation.change)
         except (Invalid, KeyError, IndexError, TypeError):
+            return None
+        after = measure(candidate.tools)
+        return candidate if after < measure(self.doc.tools) and after[1] <= self.limit else None
+
+    def attempt(self, operation: Operation) -> bool:
+        candidate = self.candidate(operation)
+        if candidate is None:
             return False
-        if candidate.tools == self.doc.tools and _same(candidate.tools, self.doc.tools):
-            return False
-        if self.oracle.test(candidate.tools, f"{self.label}: {operation.label}") != REJECT:
+        verdict = self.oracle.test(candidate.tools, f"{self.label}: {operation.label}")
+        if verdict != REJECT:
+            self.undecided_steps += verdict == UNDECIDED
             return False
         self.doc = candidate
         self.output = self.oracle.last_output
@@ -154,7 +180,7 @@ class Reducer:
         for index in range(len(self.doc.tools)):
             self._coarse_tool(index)
         while True:
-            changed, position = False, 0
+            changed, position, self.undecided_steps = False, 0, 0
             while True:
                 operations = list(self.single_operations())
                 if position >= len(operations):
@@ -165,7 +191,22 @@ class Reducer:
                     position += 1
             if not changed:
                 break
-        self.minimal = True
+        self.minimal = self.undecided_steps == 0
+        self._check_missing()
+
+    def _check_missing(self) -> None:
+        """Does an empty schema fail because something is missing? Only a run can tell."""
+        tools = []
+        for tool in self.doc.tools:
+            path = schema_path(tool)
+            if path and at(tool, path) == {}:
+                plain = make_tool(tool, "")
+                new = Doc([tool], ["/"]).clone().tools[0]
+                at(new, path).update(at(plain, schema_path(plain)))
+                tool = new
+            tools.append(tool)
+        if dumps(tools) != dumps(self.doc.tools):
+            self.missing = self.oracle.test(tools, f"{self.label}: a plain schema for the empty one") == ACCEPT
 
     # -- coarse phase -----------------------------------------------------
 
@@ -447,7 +488,7 @@ class Reducer:
                                            lambda n, i=i, text=text: n["enum"].__setitem__(i, text))
         for key in MAPS:
             names = node.get(key)
-            if key == "patternProperties" or key == "dependentSchemas" or not isinstance(names, dict):
+            if key in ("patternProperties", "dependentSchemas", "dependencies") or not isinstance(names, dict):
                 continue
             for name in names:
                 for text in short_names(name, names):
@@ -476,13 +517,3 @@ class Reducer:
                 for text in short_names(holder["name"], taken):
                     yield self._op("shorten the tool name", here, lambda t, text=text: t.update(name=text))
 
-
-def _same(a, b) -> bool:
-    """Equality that also tells True from 1 and sees key order as irrelevant."""
-    if type(a) is not type(b):
-        return False
-    if isinstance(a, dict):
-        return a.keys() == b.keys() and all(_same(a[k], b[k]) for k in a)
-    if isinstance(a, list):
-        return len(a) == len(b) and all(map(_same, a, b))
-    return a == b

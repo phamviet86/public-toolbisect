@@ -9,9 +9,10 @@ from .catalog import schema_path
 SINGLE = ("items", "additionalItems", "contains", "additionalProperties", "unevaluatedItems",
           "unevaluatedProperties", "propertyNames", "not", "if", "then", "else", "contentSchema")
 LISTS = ("allOf", "anyOf", "oneOf", "prefixItems", "items")
-MAPS = ("properties", "patternProperties", "dependentSchemas", "$defs", "definitions")
+# `dependencies` (before 2019-09) maps a name to a schema or to a list of names.
+MAPS = ("properties", "patternProperties", "dependentSchemas", "dependencies", "$defs", "definitions")
 DEFS = ("$defs", "definitions")
-# Values of these keywords are plain data, never schemas.
+DATA = ("const", "enum", "default", "example", "examples")  # values, never schemas
 
 
 class Invalid(Exception):
@@ -42,7 +43,8 @@ def children(node: dict):
                 yield (key, index), child
         elif key in MAPS and key not in DEFS and isinstance(value, dict):
             for name, child in value.items():
-                yield (key, name), child
+                if key != "dependencies" or isinstance(child, (dict, bool)):
+                    yield (key, name), child
     for key in DEFS:
         if isinstance(node.get(key), dict):
             for name, child in node[key].items():
@@ -85,6 +87,19 @@ def refs(schema):
     for path, node in walk(schema):
         if isinstance(node.get("$ref"), str):
             yield path, node
+
+
+def hidden_refs(value, known: set[int]):
+    """Objects with a `$ref` outside every schema position, such as below an unknown keyword."""
+    if isinstance(value, dict):
+        if isinstance(value.get("$ref"), str) and id(value) not in known:
+            yield value
+        for key, child in value.items():
+            if key not in DATA:
+                yield from hidden_refs(child, known)
+    elif isinstance(value, list):
+        for child in value:
+            yield from hidden_refs(child, known)
 
 
 def container_paths(root) -> dict[int, tuple]:
@@ -147,15 +162,17 @@ class Doc:
         before = []
         for root_path in new.schema_roots():
             root = at(new.tools, root_path)
-            links = []
+            links, known = [], set()
             for _, holder in refs(root):
+                known.add(id(holder))
                 path = resolve(root, holder["$ref"])
                 if path is not None:
                     links.append((holder, holder["$ref"], at(root, path), path))
-            if links:
-                before.append((root_path, links))
+            hidden = [(holder, holder["$ref"]) for holder in hidden_refs(root, known)
+                      if resolve(root, holder["$ref"]) is not None]
+            before.append((root_path, links, hidden, set(dangling(root))))
         change(new)
-        for root_path, links in before:
+        for root_path, links, hidden, loose in before:
             try:
                 root = at(new.tools, root_path)
             except (KeyError, IndexError):
@@ -173,4 +190,8 @@ class Doc:
                         holder["$ref"] = make_ref(places[id(target)])
                 elif resolve(root, ref) is None:
                     raise Invalid("the target of a $ref is gone")
+            if any(id(holder) in places and resolve(root, ref) is None for holder, ref in hidden):
+                raise Invalid("the target of a $ref is gone")
+            if set(dangling(root)) - loose:
+                raise Invalid("a $ref would dangle")
         return new

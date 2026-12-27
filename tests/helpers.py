@@ -33,7 +33,8 @@ class InProcess(Oracle):
         document = json.loads(payload)
         tools = document if isinstance(document, list) else (document.get("result") or document)["tools"]
         rule = fake.broken(self.rules, tools)
-        return {"code": 1 if rule else 0, "timeout": False, "output": rule or ""}
+        return {"code": 1 if rule else 0, "timeout": False, "output": rule or "",
+                "matched": bool(rule) and bool(self.expect) and bool(self.expect.search(rule))}
 
 
 def bound(tools, culprits):
@@ -58,15 +59,10 @@ def reduce_all(catalog, oracle, found, **options):
 
 def survivors(reducer, rules):
     """Single operations that still give a rejected result; empty for a 1-minimal tool."""
-    from toolbisect.reduce import _same
-    from toolbisect.schema import Invalid
     left = []
     for operation in reducer.single_operations():
-        try:
-            candidate = reducer.doc.edit(operation.change)
-        except (Invalid, KeyError, IndexError, TypeError):
-            continue
-        if not _same(candidate.tools, reducer.doc.tools) and fake.broken(rules, candidate.tools):
+        candidate = reducer.candidate(operation)
+        if candidate is not None and fake.broken(rules, candidate.tools):
             left.append(operation.label)
     return left
 

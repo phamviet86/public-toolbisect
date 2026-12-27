@@ -3,20 +3,29 @@
 from __future__ import annotations
 
 import json
+import re
 
 from . import __version__
-from .catalog import body_path, dumps, schema_path, tool_kind, tool_name
-from .oracle import REJECT, BudgetExhausted
+from .catalog import JSON_TYPES, body_path, dumps, schema_path, tool_kind, tool_name
+from .oracle import ACCEPT, OTHER, REJECT, UNDECIDED, BudgetExhausted
 from .reduce import rename_key, rename_property
 from .schema import DEFS, LISTS, MAPS, SINGLE, Doc, at, escape, pointer, walk
 
-VISIBLE = {"type", "format", "pattern", "required", "$ref", "$anchor", "$dynamicRef", "$dynamicAnchor", "minimum",
-           "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf", "minLength", "maxLength", "minItems",
-           "maxItems", "uniqueItems", "minContains", "maxContains", "minProperties", "maxProperties",
-           "dependentRequired", "dependencies", "readOnly", "writeOnly", "deprecated", "nullable"}
-VISIBLE_NOTE = ("Descriptions, titles, defaults, examples, `enum` and `const` values and unknown keywords are "
-                "replaced by placeholders. Tool and property names, `$defs` names, `pattern`, `format`, `$ref` and "
-                "numeric limits are still visible: check them before you share this report.")
+NUMBERS = {"minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf", "minLength", "maxLength",
+           "minItems", "maxItems", "minContains", "maxContains", "minProperties", "maxProperties"}
+FLAGS = {"uniqueItems", "readOnly", "writeOnly", "deprecated", "nullable", "exclusiveMinimum", "exclusiveMaximum"}
+WORDS = {"format", "pattern", "$anchor", "$dynamicRef", "$dynamicAnchor", "$recursiveRef"}
+# Names that say nothing private; the value is still replaced unless a rule above keeps it.
+KEYWORDS = (NUMBERS | FLAGS | WORDS | set(SINGLE) | set(LISTS) | set(MAPS) | {
+    "type", "enum", "const", "required", "dependentRequired", "$ref", "$schema", "$id", "id", "$comment",
+    "$vocabulary", "$recursiveAnchor", "title", "description", "default", "example", "examples",
+    "contentEncoding", "contentMediaType", "discriminator", "xml", "externalDocs", "x-mcp-header"})
+FIELDS = {"name", "type", "function", "strict", "title", "description", "annotations", "icons", "_meta", "execution",
+          "cache_control", "defer_loading", "input_examples"}
+VISIBLE_NOTE = ("Only known schema keywords are copied. Descriptions, titles, defaults, examples, `enum` and `const` "
+                "values, and names and values of unknown keywords are replaced by placeholders. Tool and property "
+                "names (also in `required`), `$defs` names, `pattern` and `patternProperties`, `format`, anchors, "
+                "local `$ref` and numeric limits are still visible: check them before you share this report.")
 LONG = 80
 
 
@@ -61,8 +70,9 @@ def remaining(doc: Doc, index: int, document) -> list[dict]:
 # -- redaction ------------------------------------------------------------
 
 def _data(value):
+    """A placeholder of the same form: no text, number or key of the original is kept."""
     if isinstance(value, dict):
-        return {key: _data(child) for key, child in value.items()}
+        return {f"k{i}": _data(child) for i, child in enumerate(value.values(), 1)}
     if isinstance(value, list):
         return [_data(child) for child in value]
     if isinstance(value, str):
@@ -80,26 +90,53 @@ def _choice(value, index: int):
     return f"v{index}" if isinstance(value, str) else _data(value)
 
 
-def redact_schema(schema):
-    if not isinstance(schema, dict):
-        return schema if isinstance(schema, (bool, int, float)) or schema is None else _data(schema)
-    new = {}
-    for key, value in schema.items():
-        if key in SINGLE and isinstance(value, (dict, bool)):
-            new[key] = redact_schema(value)
-        elif key in LISTS and isinstance(value, list):
-            new[key] = [redact_schema(child) for child in value]
-        elif key in MAPS and isinstance(value, dict):
-            new[key] = {name: redact_schema(child) for name, child in value.items()}
-        elif key == "enum" and isinstance(value, list):
-            new[key] = [_choice(v, i) for i, v in enumerate(value, 1)]
-        elif key == "const":
-            new[key] = _choice(value, 1)
-        elif key in VISIBLE or (key == "$schema" and isinstance(value, str) and "//json-schema.org/" in value):
-            new[key] = value
-        else:
-            new[key] = _data(value)
+def _names(value):
+    """A list of property names, as in `required`."""
+    if isinstance(value, list):
+        return [v if isinstance(v, str) else _data(v) for v in value]
+    return _data(value)
+
+
+def _keyword(key: str, value):
+    if key in SINGLE and isinstance(value, dict):
+        return redact_schema(value)
+    if key in LISTS and isinstance(value, list):
+        return [redact_schema(child) for child in value]
+    if key in MAPS and isinstance(value, dict):
+        return {name: _names(child) if key == "dependencies" and isinstance(child, list) else redact_schema(child)
+                for name, child in value.items()}
+    if key == "required":
+        return _names(value)
+    if key == "dependentRequired" and isinstance(value, dict):
+        return {name: _names(child) for name, child in value.items()}
+    if key == "enum" and isinstance(value, list):
+        return [_choice(v, i) for i, v in enumerate(value, 1)]
+    if key == "const":
+        return _choice(value, 1)
+    if key == "type":
+        if isinstance(value, list):
+            return [_keyword(key, v) for v in value]
+        return value if isinstance(value, str) and value in JSON_TYPES else _data(value)
+    keep = ((key in NUMBERS and isinstance(value, (int, float))) or (key in WORDS and isinstance(value, str))
+            or (key == "$ref" and isinstance(value, str) and value.startswith("#"))
+            or (key == "$schema" and isinstance(value, str)
+                and re.fullmatch(r"https?://json-schema\.org/[a-z0-9/-]*#?", value)))
+    return value if keep else _data(value)
+
+
+def _redact_object(value: dict, known: set, rule) -> dict:
+    new, unknown = {}, 0
+    for key, child in value.items():
+        name = key
+        if key not in known:
+            unknown += 1
+            name = f"x-redacted-{unknown}"
+        new[name] = rule(key, child) if key in known else _data(child)
     return new
+
+
+def redact_schema(schema):
+    return _redact_object(schema, KEYWORDS, _keyword) if isinstance(schema, dict) else _data(schema)
 
 
 def redact_tool(tool):
@@ -108,23 +145,16 @@ def redact_tool(tool):
     path, base = schema_path(tool), body_path(tool)
     if path == ():
         return redact_schema(tool)
+    schemas = {"outputSchema", path[-1]} if path else {"outputSchema"}
 
-    def fields(holder, schema_key):
-        new = {}
-        for key, value in holder.items():
-            if key == schema_key or key == "outputSchema":
-                new[key] = redact_schema(value)
-            elif key == "name" or key == "type":
-                new[key] = value
-            else:
-                new[key] = _data(value)
-        return new
+    def rule(key, value):
+        if key in schemas:
+            return redact_schema(value)
+        if key == "function" and base:
+            return _redact_object(value, FIELDS | schemas, rule)
+        return value if key in ("name", "type") and isinstance(value, str) else _data(value)
 
-    schema_key = path[-1] if path else None
-    if base:
-        return {**fields({k: v for k, v in tool.items() if k != "function"}, None),
-                "function": fields(tool["function"], schema_key)}
-    return fields(tool, schema_key)
+    return _redact_object(tool, FIELDS | schemas, rule)
 
 
 def anonymize(doc: Doc) -> Doc:
@@ -139,10 +169,17 @@ def anonymize(doc: Doc) -> Doc:
         for root in new.schema_roots():
             count = 0
             for _, node in list(walk(at(new.tools, root))):
-                if isinstance(node.get("properties"), dict):
-                    for name in list(node["properties"]):
-                        count += 1
-                        rename_property(node, name, f"prop_{count}_")
+                listed = [node.get("required")]
+                rules = [node[k] for k in ("dependentRequired", "dependentSchemas", "dependencies")
+                         if isinstance(node.get(k), dict)]
+                listed += [value for rule in rules for value in rule.values()]
+                properties = node.get("properties") if isinstance(node.get("properties"), dict) else {}
+                named = dict.fromkeys([*properties, *(n for rule in rules for n in rule),
+                                       *(n for names in listed if isinstance(names, list)
+                                         for n in names if isinstance(n, str))])
+                for name in named:
+                    count += 1
+                    rename_property(node, name, f"prop_{count}_")
                 for key in DEFS:
                     if isinstance(node.get(key), dict):
                         for number, name in enumerate(list(node[key]), 1):
@@ -151,21 +188,24 @@ def anonymize(doc: Doc) -> Doc:
 
 
 def shareable(reducer, oracle, anonymous: bool) -> dict:
-    """The redacted form of a finding, and whether it was seen to fail."""
+    """The redacted form of a finding, and the verdict on it (None when it was not run)."""
     oracle.stage = "report"
-    result = {"names": "kept", "reproduces": None}
+
+    def run(tools, label):
+        try:
+            return oracle.test(tools, f"{reducer.label}: {label}")
+        except BudgetExhausted:
+            return None
+
     tools = [redact_tool(t) for t in reducer.doc.tools]
-    try:
-        if anonymous:
-            hidden = [redact_tool(t) for t in anonymize(reducer.doc).tools]
-            if oracle.test(hidden, f"{reducer.label}: redacted, names replaced") == REJECT:
-                return {"names": "replaced", "reproduces": True, "tools": hidden}
-            result["names"] = "needed"
-        result["reproduces"] = oracle.test(tools, f"{reducer.label}: redacted") == REJECT
-    except BudgetExhausted:
-        if anonymous and result["names"] == "kept":  # never show names that were asked to be hidden
-            return {"names": "replaced", "reproduces": None, "tools": hidden}
-    return {**result, "tools": tools}
+    if not anonymous:
+        return {"names": "kept", "verdict": run(tools, "redacted"), "tools": tools}
+    hidden = [redact_tool(t) for t in anonymize(reducer.doc).tools]
+    verdict = run(hidden, "redacted, names replaced")
+    # Names are shown only when a run proves that the failure needs them.
+    if verdict in (ACCEPT, OTHER) and run(tools, "redacted, names kept") == REJECT:
+        return {"names": "needed", "verdict": REJECT, "tools": tools}
+    return {"names": "replaced", "verdict": verdict, "tools": hidden}
 
 
 # -- text -----------------------------------------------------------------
@@ -183,19 +223,29 @@ def describe(finding: dict) -> str:
     kind = finding["kind"]
     if kind == "count-limit":
         return (f"Too many tools: {finding['accepted']} plain probe tools are accepted, "
-                f"{finding['rejected']} are rejected.")
+                f"{finding['rejected']} are rejected. {finding['accepted']} larger ones of the same total size "
+                "are accepted, so the size is not the reason.")
     if kind == "size-limit":
         return (f"Total size limit: a tools array of {finding['accepted_bytes']} bytes (compact JSON) is accepted, "
-                f"{finding['rejected_bytes']} bytes is rejected, confirmed with padded probe tools.")
-    if kind == "size-like":
-        return (f"Probably a total size limit between {finding['accepted_bytes']} and {finding['rejected_bytes']} "
-                "bytes (compact JSON). Padded probe tools did not confirm it: the limit may count only part of a tool.")
+                f"{finding['rejected_bytes']} bytes is rejected. Probe tools padded to these two sizes confirm it "
+                "for two different numbers of tools or kinds of padding.")
+    if kind == "ambiguous-limit":
+        causes = " or ".join([f"number of tools (up to {finding['accepted']} were accepted)"] * finding["by_count"]
+                             + [f"total size (up to {finding['accepted_bytes']} bytes were accepted)"]
+                             * finding["by_size"])
+        return (f"Unclear: {finding['rejected']} tools with {finding['rejected_bytes']} bytes are rejected together"
+                + (", and accepted when any one of them is left out" if finding["exact"] else "")
+                + f". This can be a conflict between them or a limit on the {causes}; the runs could not tell which.")
+    count = len(finding["tools"])
     if kind == "duplicate-name":
-        return f"Duplicate name: {len(finding['tools'])} tools share one name, and pass once the names differ."
+        return (f"Duplicate name: {count} tools share one name. Each is accepted alone, together they are "
+                "rejected, and with distinct names they are accepted.")
     if kind == "interaction":
-        return (f"Conflict: {len(finding['tools'])} tools fail together although each was accepted "
-                "without the others.")
-    return "A combination of these tools fails, and no simpler cause was found."
+        text = f"Conflict: these {count} tools are rejected together"
+        text += (", and accepted when any one of them is left out." if finding["exact"]
+                 else ". Whether fewer of them are enough could not be decided.")
+        return text + " A limit on their number or total size was ruled out."
+    return f"These {count} tools are rejected together. No simpler cause was found."
 
 
 def text(result: dict) -> str:
@@ -219,16 +269,19 @@ def text(result: dict) -> str:
         add(f"Combination {number}: {describe(item)}")
         for tool in item["members"]:
             add(f"  - {tool['name']}  ({tool['pointer']})")
+        if item["set_aside"]:
+            add(f"  set aside to go on: {', '.join(t['name'] for t in item['set_aside'])}")
         if item["output"]:
             add(f"  error: {_excerpt(item['output'])}")
         _reduced(add, item)
     if result["unresolved"]:
         add("")
-        add("Undecided on their own (timeout, skip code, or another error): "
-            + ", ".join(t["name"] for t in result["unresolved"]))
-    if result["undecided"]:
+        add("Neither accepted nor blamed on their own:")
+        for tool in result["unresolved"]:
+            add(f"  - {tool['name']}  ({tool['pointer']}): {tool['verdict']}")
+    for note in result["notes"]:
         add("")
-        add(f"Note: {result['undecided']} candidate(s) were undecided. The reduction treats those as not failing.")
+        add(f"Note: {note}")
     if result["unstable"]:
         add("")
         add(f"Warning: {result['unstable']} candidate(s) gave different verdicts when repeated.")
@@ -238,21 +291,37 @@ def text(result: dict) -> str:
     return "\n".join(lines)
 
 
+def _state(item: dict) -> str:
+    if item["minimal"]:
+        return "1-minimal: no single step makes it smaller and still failing"
+    if item["undecided_steps"]:
+        return f"NOT proven minimal: {item['undecided_steps']} step(s) were undecided"
+    return "NOT minimal: the reduction was cut short"
+
+
+def _changed_error(item: dict) -> bool:
+    return bool(item.get("reduced")) and item["output"].split() != item["reduced_output"].split()
+
+
 def _reduced(add, item: dict) -> None:
     if not item.get("reduced"):
         return
-    state = "1-minimal" if item["minimal"] else "NOT minimal, the reduction was cut short"
+    state = _state(item)
     add(f"  reduced from {item['bytes_before']} to {item['bytes_after']} bytes ({state}):")
     for tool in item["reduced"]:
         for line in _pretty(tool).splitlines():
             add("    " + line)
+    if _changed_error(item):
+        add(f"  error for this reduced form: {_excerpt(item['reduced_output'])}")
+        add("  Warning: the error text changed during the reduction. Check that it is the same failure, "
+            "or run again with --expect.")
     add("  what remains, and where it is in your catalog:")
     for leaf in item["remaining"]:
         value = json.dumps(leaf["value"], ensure_ascii=False)
         value = value if len(value) <= LONG else value[:LONG] + "[...]"
         add(f"    {leaf['pointer']} = {value}" + (f"   <- {leaf['original']}" if leaf["original"] else ""))
-    if item["empty_schema"]:
-        add("  The schema is empty, so the failure comes from something that is missing, not from a keyword.")
+    if item["missing"]:
+        add("  Something is missing: with a plain object schema instead of the empty one, it is accepted.")
 
 
 def markdown(result: dict, include_output: bool = False) -> str:
@@ -284,31 +353,41 @@ def markdown(result: dict, include_output: bool = False) -> str:
                     add(f"- `{tool['name']}`")
         if include_output and item["output"]:
             add("")
-            add("Error:")
+            add("Error for the original:")
             add("")
             _fence(add, item["output"].strip()[:2000], "text")
+            if _changed_error(item):
+                add("")
+                add("Error for the reduced form below:")
+                add("")
+                _fence(add, item["reduced_output"].strip()[:2000], "text")
         if not share:
             continue
         add("")
-        add("Smallest form that still fails:" if item["minimal"]
-            else "Best form so far that still fails (not minimal, the reduction was cut short):")
+        add(f"Reduced form ({_state(item)}):")
         add("")
         shown, shortened = _abbreviate(share["tools"])
         _fence(add, _pretty(shown[0] if len(shown) == 1 else shown), "json")
         if shortened:
             add("")
             add("Strings shown as `<N characters>` are that long in the tested schema.")
-        if share["reproduces"] is None:
+        add("")
+        add({REJECT: "This redacted form was tested and is rejected.",
+             ACCEPT: "**This redacted form is accepted.** The failure depends on something that was redacted.",
+             OTHER: "**This redacted form is rejected with another error** than the one searched for.",
+             UNDECIDED: "The test of this redacted form was undecided.",
+             None: "This redacted form was not tested."}[share["verdict"]])
+        if _changed_error(item):
             add("")
-            add("This redacted form was not tested.")
-        elif not share["reproduces"]:
-            add("")
-            add("**This redacted form does not fail.** The failure depends on a redacted value.")
+            add("The error text changed during the reduction, so check that this is the same failure.")
         if share["names"] == "needed":
             names.append(str(number))
-        if item["empty_schema"]:
+        if item["missing"]:
             add("")
-            add("The schema is empty: the failure comes from something that is missing.")
+            add("Something is missing: with a plain object schema instead of the empty one, it is accepted.")
+    for note in result["notes"]:
+        add("")
+        add(f"Note: {note}")
     add("")
     add("## Redaction")
     add("")
@@ -346,11 +425,6 @@ def _abbreviate(value):
     return value, False
 
 
-def is_empty_schema(tool) -> bool:
-    path = schema_path(tool)
-    return path is not None and at(tool, path) == {}
-
-
 def member(catalog, index: int) -> dict:
     return {"index": index, "name": tool_name(catalog.tools[index], index), "pointer": catalog.pointer(index)}
 
@@ -366,4 +440,5 @@ def reduction(catalog, reducer, indexes: list[int]) -> dict:
     return {"reduced": tools, "minimal": reducer.minimal, "remaining": leaves,
             "bytes_before": sum(len(dumps(catalog.tools[i])) for i in indexes),
             "bytes_after": sum(len(dumps(t)) for t in tools),
-            "empty_schema": any(is_empty_schema(t) for t in tools)}
+            "undecided_steps": reducer.undecided_steps, "reduced_output": reducer.output,
+            "missing": reducer.missing}

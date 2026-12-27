@@ -6,6 +6,7 @@ to the `initialize` handshake of 2025-11-25 and earlier, as the stdio page of th
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import queue
@@ -24,6 +25,10 @@ UNSUPPORTED_VERSION = -32022
 MODERN_ERRORS = {-32020, -32021, UNSUPPORTED_VERSION}
 CLIENT = {"name": "toolbisect", "version": __version__}
 MAX_PAGES = 1000
+MAX_LINE = 32 * 1024 * 1024    # bytes in one message
+MAX_TOTAL = 128 * 1024 * 1024  # bytes in all messages
+MAX_WAITING = 64               # messages read ahead
+MAX_ID = 1000                  # characters in the id of a request from the server
 
 
 class FetchError(Exception):
@@ -41,52 +46,89 @@ class Server:
     def __init__(self, argv: list[str]):
         self.log = tempfile.TemporaryFile()
         try:
-            self.process = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log,
+            # Unbuffered, so that no lock is held while a write waits for the server.
+            self.process = subprocess.Popen(argv, bufsize=0, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log,
                                             start_new_session=os.name == "posix")
         except OSError as error:
             self.log.close()
             raise FetchError(f"cannot start the server: {error}") from error
-        self.lines: queue.Queue = queue.Queue()
+        self.lines: queue.Queue = queue.Queue(MAX_WAITING)
+        self.closing = threading.Event()
         self.last_id = 0
-        threading.Thread(target=self._read, daemon=True).start()
+        self.writer: threading.Thread | None = None
+        self.reader = threading.Thread(target=self._read, daemon=True)
+        self.reader.start()
+
+    def _put(self, item) -> None:
+        while not self.closing.is_set():
+            try:
+                return self.lines.put(item, timeout=0.2)
+            except queue.Full:
+                continue
 
     def _read(self) -> None:
+        total = 0
         try:
-            for line in self.process.stdout:
-                self.lines.put(line)
-        except ValueError:
+            with io.BufferedReader(self.process.stdout) as stream:
+                while line := stream.readline(MAX_LINE + 1):
+                    total += len(line)
+                    if len(line) > MAX_LINE or total > MAX_TOTAL:
+                        return self._put(FetchError(f"the server sent more than {MAX_LINE} bytes in one message, "
+                                                    f"or {MAX_TOTAL} in all"))
+                    self._put(line)
+        except (OSError, ValueError):
             pass
-        self.lines.put(None)
+        self._put(None)
 
-    def send(self, message: dict) -> None:
-        try:
-            self.process.stdin.write(json.dumps({"jsonrpc": "2.0", **message}).encode() + b"\n")
-            self.process.stdin.flush()
-        except (OSError, ValueError) as error:
-            raise FetchError(f"the server closed its input{self.tail()}") from error
+    def send(self, message: dict, deadline: float) -> None:
+        """Write one message. A server that stops reading must not block past the deadline."""
+        data = memoryview(json.dumps({"jsonrpc": "2.0", **message}).encode() + b"\n")
+        failure: list[Exception] = []
+
+        def write() -> None:
+            rest = data
+            try:
+                while rest:
+                    rest = rest[self.process.stdin.write(rest):]
+            except (OSError, ValueError) as error:
+                failure.append(error)
+
+        self.writer = threading.Thread(target=write, daemon=True)
+        self.writer.start()
+        self.writer.join(max(0.0, deadline - time.monotonic()))
+        if self.writer.is_alive():
+            raise TimeoutError(f"the server stopped reading its input{self.tail()}")
+        if failure:
+            raise FetchError(f"the server closed its input{self.tail()}") from failure[0]
 
     def request(self, method: str, params: dict, timeout: float) -> dict:
         self.last_id += 1
-        self.send({"id": self.last_id, "method": method, "params": params})
         deadline = time.monotonic() + timeout
+        self.send({"id": self.last_id, "method": method, "params": params}, deadline)
         while True:
+            left = deadline - time.monotonic()
             try:
-                line = self.lines.get(timeout=max(0.0, deadline - time.monotonic()))
+                if left <= 0:  # also when the server never stops sending other messages
+                    raise queue.Empty
+                line = self.lines.get(timeout=left)
             except queue.Empty:
                 raise TimeoutError(f"no answer to {method} within {timeout:g} s{self.tail()}") from None
             if line is None:
                 raise FetchError(f"the server exited before it answered {method}{self.tail()}")
+            if isinstance(line, FetchError):
+                raise line
             try:
                 message = json.loads(line)
-            except ValueError:
+            except (ValueError, RecursionError):
                 continue  # not a protocol message; some servers log to stdout
             if not isinstance(message, dict):
                 continue
             if "method" in message:
-                if "id" in message:  # a legacy server may ask; only ping needs a real answer
+                # A legacy server may ask something; only ping needs a real answer.
+                if isinstance(message.get("id"), (str, int)) and len(str(message["id"])) <= MAX_ID:
                     answer = ({"result": {}} if message["method"] == "ping"
                               else {"error": {"code": -32601, "message": "Method not found"}})
-                    self.send({"id": message["id"], **answer})
+                    self.send({"id": message["id"], **answer}, deadline)
                 continue
             if message.get("id") != self.last_id:
                 continue
@@ -107,6 +149,10 @@ class Server:
 
     def close(self) -> None:
         """Close stdin, wait, then terminate, then kill."""
+        self.closing.set()
+        if self.writer is not None and self.writer.is_alive():
+            kill_group(self.process)  # it does not read, so closing stdin tells it nothing
+            self.writer.join(2)
         try:
             self.process.stdin.close()
         except OSError:
@@ -124,6 +170,7 @@ class Server:
                 pass
         kill_group(self.process)
         self.process.wait()
+        self.reader.join(2)
         self.log.close()
 
 
@@ -136,7 +183,7 @@ def _meta(version: str) -> dict:
 def _initialize(server: Server, timeout: float) -> str:
     result = server.request("initialize", {"protocolVersion": LEGACY, "capabilities": {}, "clientInfo": CLIENT},
                             timeout)
-    server.send({"method": "notifications/initialized"})
+    server.send({"method": "notifications/initialized"}, time.monotonic() + timeout)
     return str(result.get("protocolVersion"))
 
 
@@ -176,8 +223,10 @@ def fetch(argv: list[str], timeout: float = 30.0, probe_timeout: float = 5.0) ->
             cursor = page.get("nextCursor")
             if cursor is None:  # an empty string is a valid cursor
                 return tools, version
+            if not isinstance(cursor, str):
+                raise FetchError(f"the server returned a nextCursor that is not a string: {json.dumps(cursor)[:200]}")
             if cursor in seen:
-                raise FetchError(f"the server returned the cursor {cursor!r} twice; stopping after {len(tools)} tools")
+                raise FetchError(f"the server returned the cursor {cursor[:200]!r} twice; stopping after {len(tools)} tools")
             seen.add(cursor)
             params = {**base, "cursor": cursor}
         raise FetchError(f"more than {MAX_PAGES} pages")

@@ -28,7 +28,8 @@ def tool_kind(item) -> str:
         return "openai-responses" if item.get("type") == "function" else "function"
     if isinstance(item.get("name"), str):
         return "opaque"  # a provider's built-in tool, or a tool without any schema
-    if item.get("type") in JSON_TYPES or isinstance(item.get("type"), list) or SCHEMA_HINTS & set(item):
+    kind = item.get("type")
+    if isinstance(kind, list) or (isinstance(kind, str) and kind in JSON_TYPES) or SCHEMA_HINTS & set(item):
         return "schema"
     return "opaque"
 
@@ -65,9 +66,15 @@ def tool_name(item, index: int | None = None) -> str:
     return f"(unnamed #{index})" if index is not None else "(unnamed)"
 
 
-def make_tool(like, name: str, description: str = "Probe tool.") -> dict:
-    """A plain tool, in the same shape as `like`, that any validator should accept."""
-    schema = {"type": "object", "properties": {"q": {"type": "string"}}}
+def make_tool(like, name: str, padding: int = 0, comment: bool = False) -> dict:
+    """A small plain tool, in the same shape as `like`, that any validator should accept.
+
+    `padding` characters go into the description or, with `comment`, into a `$comment`.
+    """
+    description = "Probe." + ("" if comment else "x" * padding)
+    schema = {"type": "object", "properties": {}}
+    if comment:
+        schema["$comment"] = "x" * padding
     kind = tool_kind(like)
     if kind == "schema":
         return {**schema, "description": description}

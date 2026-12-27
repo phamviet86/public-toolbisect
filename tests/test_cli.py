@@ -64,7 +64,7 @@ class Run(Case):
         first = json.loads(self.cli("run", DEMO, "--json", "--out", "out", "--", *GATEWAY).stdout)
         self.assertEqual(sorted(c["index"] for c in first["culprits"]), [37, 118, 163])
         self.assertTrue(first["complete"] and all(c["minimal"] for c in first["culprits"]))
-        self.assertTrue(all(c["shareable"]["reproduces"] for c in first["culprits"]))
+        self.assertTrue(all(c["shareable"]["verdict"] == "rejected" for c in first["culprits"]))
         for name in ("culprit-1.json", "culprit-2.json", "culprit-3.json"):
             command = [sys.executable, os.path.join(EXAMPLES, "demo_gateway.py"), os.path.join(self.dir, "out", name)]
             self.assertEqual(subprocess.run(command, capture_output=True).returncode, 1)
@@ -314,7 +314,7 @@ class Examples(Case):
                                    os.path.join(EXAMPLES, "silent_drop.py"), "{file}", "--count", r"(\d+) tools loaded",
                                    "--", sys.executable, client, "{file}").stdout)
         self.assertEqual([c["index"] for c in done["culprits"]], [6])
-        self.assertTrue(done["culprits"][0]["empty_schema"])
+        self.assertTrue(done["culprits"][0]["missing"])
 
     def test_json_schema_check(self):
         try:

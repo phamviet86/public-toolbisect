@@ -167,7 +167,7 @@ class Refusals(unittest.TestCase):
             bisect({"tools": catalogs.mcp(catalogs.rng(0), 5)}, "empty-anyof")
 
     def test_everything_fails(self):
-        with self.assertRaisesRegex(NotReproduced, "also fails on an empty catalog"):
+        with self.assertRaisesRegex(NotReproduced, "no small catalog was accepted"):
             bisect({"tools": catalogs.mcp(catalogs.rng(0), 5)}, "count=-1")
 
     def test_budget_ends_in_both_stages(self):
