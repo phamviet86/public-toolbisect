@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.1.2
+
+Fixes from a second independent review.
+
+Privacy:
+
+- `--anonymize-names` now also replaces names in references that lead nowhere, anchor names, and property names in the `outputSchema` of a tool without an input schema or inside `function`. Before, they were published although the report said that names were replaced.
+- A `$dynamicRef` or `$recursiveRef` to another document is replaced, as `$ref` already was.
+
+Wrong statements:
+
+- After a limit, the report no longer says that all the remaining tools were accepted together when only a subset was. It gives the size of the subset.
+- "Where it is in your catalog" shows the former value when the reducer replaced it.
+- The report warns when the redacted form fails with another error text than before. A `$ref` through an unknown keyword is rewritten together with the keyword, and its target is redacted as a schema, so such failures mostly survive redaction.
+
+Lost results:
+
+- Half of a surrogate pair in a string, such as `"\ud83d"`, was written as invalid UTF-8, so a harmless tool could be blamed, and the result could not be printed. It is now written as a JSON escape, also in the output and the files.
+- An error while the shareable form is made no longer ends the run. The finding is kept, and the report says that the schema is left out. The result is printed before files are written, and `--out` is created before the search.
+
+Search:
+
+- A tool that was set aside for a duplicate name is put back under a distinct name, so its other conflicts are found.
+- A conflict together with a size limit was reported as many findings without a known cause. The search now goes on with the smaller group that fails.
+
+Changes in `result.json`: new are `shareable.same_error`, `shareable.error`, `was` in `remaining`, and `renamed` and `tested_as` in combinations.
+
 ## 0.1.1
 
 Fixes from an independent review of 0.1.0.

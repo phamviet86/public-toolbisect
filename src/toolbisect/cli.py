@@ -78,6 +78,9 @@ def main(argv: list[str] | None = None) -> int:
     options = parser.parse_args(argv)
     if not command:
         parser.error("put the command after `--`")
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="json-escape")
     try:
         return _fetch(options, command) if options.action == "fetch" else _run(options, command)
     except (CatalogError, CommandError, FetchError, OSError, re.error) as error:
@@ -91,7 +94,7 @@ def _fetch(options, command: list[str]) -> int:
     tools, version = fetch(command, options.timeout)
     data = json.dumps({"tools": tools}, ensure_ascii=False, indent=2) + "\n"
     if options.output:
-        with open(options.output, "w", encoding="utf-8") as handle:
+        with open(options.output, "w", encoding="utf-8", errors="json-escape") as handle:
             handle.write(data)
     else:
         sys.stdout.write(data)
@@ -107,6 +110,8 @@ def _run(options, command: list[str]) -> int:
     if options.max_calls < 1 or options.repeat < 1 or options.timeout <= 0:
         raise CommandError("--max-calls, --repeat and --timeout must be positive")
     catalog = Catalog.load(options.catalog)
+    if options.out:
+        os.makedirs(options.out, exist_ok=True)  # better now than after a long search
     if catalog.next_cursor:
         print("toolbisect: warning: the catalog has a nextCursor, so it is only one page of the list",
               file=sys.stderr)
@@ -137,7 +142,9 @@ def _bisect(options, catalog: Catalog, oracle: Oracle) -> int:
             jobs = [((0, n), [i]) for n, i in enumerate(found.culprits)]
             jobs += [((1, n), c["tools"]) for n, c in enumerate(found.combinations) if 1 < len(c["tools"]) <= 3]
             for number, (key, indexes) in enumerate(jobs, 1):
-                reducers[key] = Reducer(oracle, [catalog.tools[i] for i in indexes],
+                renamed = found.combinations[key[1]].get("renamed", {}) if key[0] else {}
+                reducers[key] = Reducer(oracle, [search.distinct[i] if i in renamed else catalog.tools[i]
+                                                 for i in indexes],
                                         [catalog.pointer(i) for i in indexes],
                                         aggressive=options.aggressive, label=f"finding {number}")
                 reducers[key].run()
@@ -147,9 +154,15 @@ def _bisect(options, catalog: Catalog, oracle: Oracle) -> int:
         stopped = "interrupted"
 
     result = _result(options, catalog, oracle, found, reducers, stopped)
+    # The result is printed first, so that a problem with the files cannot lose it.
+    print(json.dumps(result, ensure_ascii=False, indent=2) if options.json else text(result), flush=True)
     if options.out:
-        _write(options, catalog, result, found)
-    print(json.dumps(result, ensure_ascii=False, indent=2) if options.json else text(result))
+        try:
+            _write(options, catalog, result, found)
+        except Exception as error:
+            print(f"toolbisect: the files in {options.out} are not complete: {type(error).__name__}: {error}",
+                  file=sys.stderr)
+            return EXIT_USAGE
     if stopped == "interrupted":
         return EXIT_INTERRUPTED
     return EXIT_FOUND if result["complete"] else EXIT_INCOMPLETE
@@ -162,13 +175,20 @@ def _result(options, catalog, oracle, found, reducers, stopped) -> dict:
                          **_details(options, catalog, oracle, reducers.get((0, n)), [index], stopped)})
     for n, item in enumerate(found.combinations):
         combinations.append({**item, "set_aside": [member(catalog, i) for i in item["set_aside"]],
-                             "members": [member(catalog, i) for i in item["tools"]],
+                             "members": [{**member(catalog, i), **({"tested_as": item["renamed"][i]}
+                                                                   if i in item.get("renamed", {}) else {})}
+                                         for i in item["tools"]],
                              **_details(options, catalog, oracle, reducers.get((1, n)), item["tools"], stopped)})
     notes = []
     kinds = {c["kind"] for c in found.combinations}
     if kinds & {"interaction", "unexplained", "ambiguous-limit"}:
-        notes.append(("The tools that are left after setting the named ones aside were accepted together. "
-                      if found.clean else "") +
+        gone = {i for c in found.combinations for i in c["set_aside"]}.union(found.culprits, found.unresolved)
+        accepted = ""
+        if found.clean and len(found.clean) == len(catalog.tools) - len(gone):
+            accepted = "The tools that are left after setting the named ones aside were accepted together. "
+        elif found.clean:
+            accepted = f"Of the tools that are left, a subset of {len(found.clean)} that fits the limit was accepted. "
+        notes.append(accepted +
                      "Other combinations of tools may fail too; the search does not rule that out.")
     if kinds & {"count-limit", "size-limit", "ambiguous-limit"}:
         notes.append("Tools were checked in groups that stay inside the limit, so a conflict between tools of "
@@ -193,15 +213,19 @@ def _details(options, catalog, oracle, reducer, indexes, stopped) -> dict:
     if options.out:
         if stopped == "interrupted":
             oracle.max_calls = oracle.calls  # no new runs after Ctrl-C
-        details["shareable"] = shareable(reducer, oracle, options.anonymize_names)
+        try:
+            details["shareable"] = shareable(reducer, oracle, options.anonymize_names)
+        except (Exception, KeyboardInterrupt) as error:  # the finding itself must survive this
+            if isinstance(error, KeyboardInterrupt):
+                oracle.max_calls = oracle.calls
+            details["shareable"] = {"names": None, "verdict": None, "same_error": None, "tools": None,
+                                    "error": type(error).__name__}
     return details
 
 
 def _write(options, catalog, result, found) -> None:
-    os.makedirs(options.out, exist_ok=True)
-
     def save(name: str, value) -> None:
-        with open(os.path.join(options.out, name), "w", encoding="utf-8") as handle:
+        with open(os.path.join(options.out, name), "w", encoding="utf-8", errors="json-escape") as handle:
             handle.write(value if isinstance(value, str)
                          else json.dumps(value, ensure_ascii=False, indent=2) + "\n")
 

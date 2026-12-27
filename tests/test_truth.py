@@ -121,6 +121,10 @@ class Truth(unittest.TestCase):
         oracle = RandomOracle(catalog, validator, max_calls=rng.choice([5, 25, 80, 3000, 3000, 3000, 3000]))
         search = Search(catalog, oracle)
         found, stopped, reducers = search.found, None, {}
+
+        def tested(item):  # a tool set aside for its name comes back under another one
+            return [search.distinct[i] if i in item.get("renamed", {}) else tools[i] for i in item["tools"]]
+
         try:
             search.run()
             for n, i in enumerate(found.culprits[:2]):
@@ -128,7 +132,7 @@ class Truth(unittest.TestCase):
                 reducers[0, n].run()
             for n, item in enumerate(found.combinations[:2]):
                 if 1 < len(item["tools"]) <= 3:
-                    reducers[1, n] = Reducer(oracle, [tools[i] for i in item["tools"]], [f"/{i}" for i in item["tools"]])
+                    reducers[1, n] = Reducer(oracle, tested(item), [f"/{i}" for i in item["tools"]])
                     reducers[1, n].run()
         except NotReproduced:
             self.assertTrue(validator.verdict(tools) != REJECT or validator.verdict([]) != ACCEPT)
@@ -144,21 +148,24 @@ class Truth(unittest.TestCase):
         def true_fault(ids):
             return fault([tools[i] for i in ids])
 
+        def without(group, i):
+            return group[:i] + group[i + 1:]
+
         kinds = []
         for i in found.culprits:
             self.assertEqual(verdict([i]), REJECT)
         for i, stated in found.unresolved.items():
             self.assertEqual(verdict([i]), stated)
         for item in found.combinations:
-            kind, group = item["kind"], item["tools"]
+            kind, group = item["kind"], tested(item)
             kinds.append(kind)
             if item.get("exact"):
-                for i in group:
-                    self.assertEqual(verdict([j for j in group if j != i]), ACCEPT)
+                for i in range(len(group)):
+                    self.assertEqual(validator.verdict(without(group, i)), ACCEPT)
             if group:
-                self.assertEqual(verdict(group), REJECT)
+                self.assertEqual(validator.verdict(group), REJECT)
             if kind == "duplicate-name":
-                self.assertEqual(true_fault(group), "duplicate")
+                self.assertEqual(fault(group), "duplicate")
             elif kind == "count-limit":
                 self.assertIsNotNone(validator.max_count)
                 self.assertLessEqual(item["accepted"], validator.max_count)
@@ -175,7 +182,7 @@ class Truth(unittest.TestCase):
                     self.assertLess(item["accepted_bytes"], item["rejected_bytes"])
             elif kind == "interaction":
                 if item["exact"]:
-                    self.assertIn(true_fault(group), ("conflict", "duplicate"))
+                    self.assertIn(fault(group), ("conflict", "duplicate"))
             else:
                 self.assertEqual(kind, "unexplained")
         if found.clean is not None:
@@ -210,6 +217,10 @@ class Truth(unittest.TestCase):
             if options.anonymize_names and share["names"] == "kept":
                 self.fail("names were shown although they should be replaced")
         plain, report = text(result), markdown(result)
+        if "after setting the named ones aside were accepted together" in plain:
+            gone = {t["index"] for item in result["combinations"] for t in item["set_aside"]}
+            gone.update(t["index"] for t in result["culprits"] + result["unresolved"])
+            self.assertEqual(validator.verdict([t for i, t in enumerate(catalog.tools) if i not in gone]), ACCEPT)
         if not result["complete"]:
             self.assertIn("INCOMPLETE", plain)
             self.assertIn("incomplete", report)

@@ -30,5 +30,7 @@ Python 3.10+, standard library only. No build step.
 - By default no operation may create a construct that strict validators reject. `test_opaque_error_does_not_drift` checks this.
 - An undecided run is never evidence: do not clear or blame a tool because of it, do not state anything from it, and do not cache it. Compare with `ACCEPT` and `REJECT` explicitly; there are four verdicts.
 - A new kind of finding needs a check in `test_truth.py` against the planted rules.
+- Every local reference must name the same place before and after redaction; `test_references_survive_redaction_and_new_names` checks this.
+- A failure while a report is made must not lose the result of the search.
 - Redaction keeps only what `report.py` lists as visible. Never copy a value because it looks harmless.
 - When output shown in `README.md` changes, run the example again and update it.

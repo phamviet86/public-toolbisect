@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import codecs
 import copy
 import json
 
@@ -90,8 +91,19 @@ def make_tool(like, name: str, padding: int = 0, comment: bool = False) -> dict:
     return {"name": name, "description": description, "inputSchema": schema}
 
 
+def _escape(error):
+    """Write what an encoding cannot hold, such as half of an emoji, as JSON `\\uXXXX` escapes."""
+    if not isinstance(error, UnicodeEncodeError):
+        raise error
+    units = error.object[error.start:error.end].encode("utf-16-be", "surrogatepass").hex()
+    return "".join("\\u" + units[i:i + 4] for i in range(0, len(units), 4)), error.end
+
+
+codecs.register_error("json-escape", _escape)
+
+
 def dumps(value) -> bytes:
-    return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8", "surrogatepass")
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8", "json-escape")
 
 
 class Catalog:

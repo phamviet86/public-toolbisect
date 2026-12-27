@@ -36,7 +36,7 @@ Culprit 1: list_commit_037  (/tools/37)
       }
     }
   what remains, and where it is in your catalog:
-    /name = "a"   <- /tools/37/name
+    /name = "a"   <- /tools/37/name (was "list_commit_037")
     /inputSchema/type = "object"   <- /tools/37/inputSchema/type
     /inputSchema/properties/a/enum = ["w"]   <- /tools/37/inputSchema/properties/format/enum
 
@@ -141,7 +141,7 @@ toolbisect run tools.json -- python3 examples/silent_drop.py {file} \
 
 When the last tool passes on its own, no single tool is to blame. toolbisect then tests for duplicate names, a limit on the number of tools, a limit on the total size, and a conflict between a few tools. It names a cause only after a run that rules out the others: renamed tools for a duplicate name, fewer but larger probe tools for a count limit, probe tools of two sizes for a size limit. When the runs cannot tell a conflict from a limit, the report says so (`ambiguous-limit`).
 
-For conflicts, one tool of each is set aside, and the search then puts it back to look for further conflicts with it.
+For conflicts, one tool of each is set aside, and the search then puts it back to look for further conflicts with it. All but one of the tools that share a name are set aside too, and come back under a distinct name. The report then says `tested under the name ...`.
 
 An undecided run never clears or blames a tool and never supports a statement. A result that depends on one is reported as incomplete or not proven minimal.
 
@@ -164,7 +164,7 @@ The same script measures drift. With an unhelpful error and a strict fake valida
 
 - The search assumes that adding tools never repairs a failure. If it does, culprits can be missed.
 - If several errors exist and `--expect` selects one, tools with another error are listed separately and the exit code is 4.
-- Conflicts between tools: the search looks for more than one, but does not prove that there are no others. The tools it sets aside are enough for the rest to be accepted.
+- Conflicts between tools: the search looks for more than one, but does not prove that there are no others. After a count or size limit it also leaves out tools that no longer fit, and then only the subset that it kept was accepted; the report gives its size.
 - When a count or size limit is found, the other tools are checked in groups that fit the limit. A conflict between two tools in different groups is then missed.
 - A size limit is given as a range, measured on the `tools` array as compact JSON. With few or very small tools it often cannot be told apart from a count limit or a conflict, and is reported as `ambiguous-limit`.
 - A provider can count tools or bytes in a way that probe tools do not trigger. Such limits are also reported as ambiguous.
@@ -178,7 +178,7 @@ The same script measures drift. With an unhelpful error and a strict fake valida
 
 toolbisect itself sends nothing anywhere. Your test command may.
 
-`report.md` copies only known schema keywords. It replaces descriptions, titles, defaults, examples, `enum` and `const` values, and the names and values of unknown keywords and fields with placeholders, at any depth. It also gives the verdict on the redacted form: rejected, accepted, another error, undecided or not tested. **Tool and property names (also in `required`), `$defs` names, `pattern` and `patternProperties`, `format`, anchors, local `$ref` and numeric limits stay visible.** With `--anonymize-names`, a name is shown only when a run proved that the failure needs the names of that finding; `patternProperties` stay visible. Read it before you share it. The error text is left out unless you pass `--include-output`.
+`report.md` copies only known schema keywords. It replaces descriptions, titles, defaults, examples, `enum` and `const` values, and the names and values of unknown keywords and fields with placeholders, at any depth. It also gives the verdict on the redacted form: rejected, accepted, another error, undecided or not tested, and warns when its error text differs from the one before redaction. A local `$ref` that leads through a replaced name is rewritten to the new one. **Tool and property names (also in `required`), `$defs` names, `pattern` and `patternProperties`, `format`, anchors, local `$ref` and numeric limits stay visible.** With `--anonymize-names`, a name is shown only when a run proved that the failure needs the names of that finding; `pattern`, `patternProperties` and `format` stay visible. If a schema cannot be redacted, it is left out of the report. Read it before you share it. The error text is left out unless you pass `--include-output`.
 
 The terminal output, `result.json`, the minimal catalogs, `clean.json` and the cache in `.toolbisect/` are **not** redacted. The cache holds the output of your command.
 

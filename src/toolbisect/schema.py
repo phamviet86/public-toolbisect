@@ -12,6 +12,7 @@ LISTS = ("allOf", "anyOf", "oneOf", "prefixItems", "items")
 # `dependencies` (before 2019-09) maps a name to a schema or to a list of names.
 MAPS = ("properties", "patternProperties", "dependentSchemas", "dependencies", "$defs", "definitions")
 DEFS = ("$defs", "definitions")
+REFS = ("$ref", "$dynamicRef", "$recursiveRef")
 DATA = ("const", "enum", "default", "example", "examples")  # values, never schemas
 
 
@@ -78,6 +79,23 @@ def resolve(root, ref: str):
     return tuple(path)
 
 
+def places(root, path) -> list[int]:
+    """The position of every step of `path`; it stays valid when keys are renamed in place."""
+    found = []
+    for key in path:
+        found.append(list(root).index(key) if isinstance(root, dict) else key)
+        root = root[key]
+    return found
+
+
+def path_at(root, positions) -> tuple:
+    path = []
+    for position in positions:
+        path.append(list(root)[position] if isinstance(root, dict) else position)
+        root = root[path[-1]]
+    return tuple(path)
+
+
 def make_ref(path) -> str:
     return "#" + quote(pointer(path), safe="/~!$&'()*+,;=:@-._")
 
@@ -87,6 +105,22 @@ def refs(schema):
     for path, node in walk(schema):
         if isinstance(node.get("$ref"), str):
             yield path, node
+
+
+def reachable(root):
+    """Yield (path, node) like `walk`, and also what a `$ref` reaches outside the schema positions."""
+    seen, todo = set(), [()]
+    while todo:
+        start = todo.pop(0)
+        for path, node in walk(at(root, start), start):
+            if id(node) in seen:
+                continue
+            seen.add(id(node))
+            yield path, node
+            for key in REFS:
+                target = resolve(root, node[key]) if isinstance(node.get(key), str) else None
+                if target is not None:
+                    todo.append(target)
 
 
 def hidden_refs(value, known: set[int]):
@@ -152,7 +186,7 @@ class Doc:
             path = schema_path(tool)
             if path is not None and isinstance(at(tool, path), dict):
                 found.append((index, *path))
-            if path and isinstance(tool.get("outputSchema"), dict):
+            if path != () and isinstance(tool, dict) and isinstance(tool.get("outputSchema"), dict):
                 found.append((index, "outputSchema"))
         return found
 

@@ -48,6 +48,8 @@ class Search:
         # Sizes that were accepted once a limit is suspected; groups are kept inside them.
         self.max_count: int | None = None
         self.max_bytes: int | None = None
+        # Tools that were set aside for their name, with a name that no other tool has.
+        self.distinct: dict[int, dict] = {}
         # The most tools and the most bytes seen in accepted catalogs, not always in the same one.
         self.top_count = 0
         self.top_bytes = 0
@@ -144,7 +146,13 @@ class Search:
             before, left = left, self._open()
             if left == before:
                 break
-        self._more_conflicts()
+        tools, sizes = self.tools, self.sizes
+        try:
+            self.tools = [self.distinct.get(i, tool) for i, tool in enumerate(tools)]
+            self.sizes = [len(dumps(tool)) + 1 for tool in self.tools]
+            self._more_conflicts()
+        finally:
+            self.tools, self.sizes = tools, sizes
         if self.found.clean is not None:
             clean = self._without(self.found.clean)
             if clean != self.found.clean and self.test(clean) != ACCEPT:
@@ -281,6 +289,9 @@ class Search:
             return False
         if set(tools) & self._set_aside():
             set_aside = []  # already dealt with
+        renamed = {i: tool_name(self.tools[i], i) for i in tools if self.tools[i] is self.distinct.get(i)}
+        if renamed:
+            details["renamed"] = renamed
         self.found.combinations.append({"kind": kind, "tools": tools, "set_aside": set_aside, "output": output,
                                         **details})
         return True
@@ -297,9 +308,12 @@ class Search:
             if REJECT in verdicts:
                 hit = True
                 continue
-            renamed = [self._renamed(self.tools[i], f"{name}_{n}") for n, i in enumerate(same)]
+            taken = {tool_name(tool) for tool in [*self.tools, *self.distinct.values()]}
+            free = (f"{name}_{n}" for n in range(len(taken) + len(same)) if f"{name}_{n}" not in taken)
+            renamed = [self._renamed(self.tools[i], other) for i, other in zip(same, free)]
             if set(verdicts) == {ACCEPT} and self.oracle.test(renamed, "the same tools, distinct names") == ACCEPT:
                 hit = self._add("duplicate-name", same, same[1:], output, name=name) or hit
+                self.distinct.update(zip(same[1:], renamed[1:]))
         return hit
 
     @staticmethod
@@ -387,6 +401,8 @@ class Search:
                              by_count=by_count, by_size=by_size, accepted=self.top_count,
                              accepted_bytes=self.top_bytes, rejected=count, rejected_bytes=size)
         smallest = sorted(smallest)
+        if len(smallest) < len(group):  # fewer tools fail as well: look for the reason there
+            return self._size_or_interaction(smallest)
         return self._add("unexplained", smallest, [smallest[-1]], small_output)
 
     def _same_size(self, members: list[int]) -> str | None:
@@ -460,7 +476,14 @@ class Search:
         def conflicts():
             return [set(c["tools"]) for c in self.found.combinations if c["kind"] == "interaction"]
 
-        aside = sorted({i for c in self.found.combinations if c["kind"] == "interaction" for i in c["set_aside"]})
+        aside = {i for c in self.found.combinations if c["kind"] == "interaction" for i in c["set_aside"]}
+        # Duplicates come back under a distinct name; one run clears them all when nothing else is wrong.
+        renamed = self._set_aside().intersection(self.distinct)
+        together = sorted(renamed.union(self.found.clean))
+        if renamed and (self._fit(together) != together
+                        or self.test(together, f"{len(together)} tools, duplicates under distinct names") != ACCEPT):
+            aside |= renamed
+        aside = sorted(aside)
         for index in aside:
             while True:
                 partners = {min(c - {index}) for c in conflicts() if index in c}

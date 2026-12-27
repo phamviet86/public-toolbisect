@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "toolbisect"
-version = "0.1.1"
+version = "0.1.2"
 description = "Find which tool schemas make an LLM tool catalog fail, and shrink each to a minimal schema that still fails."
 readme = "README.md"
 requires-python = ">=3.10"

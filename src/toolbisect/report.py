@@ -8,16 +8,16 @@ import re
 from . import __version__
 from .catalog import JSON_TYPES, body_path, dumps, schema_path, tool_kind, tool_name
 from .oracle import ACCEPT, OTHER, REJECT, UNDECIDED, BudgetExhausted
-from .reduce import rename_key, rename_property
-from .schema import DEFS, LISTS, MAPS, SINGLE, Doc, at, escape, pointer, walk
+from .schema import (DEFS, LISTS, MAPS, REFS, SINGLE, Doc, at, escape, make_ref, path_at, places, pointer, reachable,
+                     resolve, walk)
 
 NUMBERS = {"minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf", "minLength", "maxLength",
            "minItems", "maxItems", "minContains", "maxContains", "minProperties", "maxProperties"}
 FLAGS = {"uniqueItems", "readOnly", "writeOnly", "deprecated", "nullable", "exclusiveMinimum", "exclusiveMaximum"}
-WORDS = {"format", "pattern", "$anchor", "$dynamicRef", "$dynamicAnchor", "$recursiveRef"}
+WORDS = {"format", "pattern", "$anchor", "$dynamicAnchor"}
 # Names that say nothing private; the value is still replaced unless a rule above keeps it.
-KEYWORDS = (NUMBERS | FLAGS | WORDS | set(SINGLE) | set(LISTS) | set(MAPS) | {
-    "type", "enum", "const", "required", "dependentRequired", "$ref", "$schema", "$id", "id", "$comment",
+KEYWORDS = (NUMBERS | FLAGS | WORDS | set(REFS) | set(SINGLE) | set(LISTS) | set(MAPS) | {
+    "type", "enum", "const", "required", "dependentRequired", "$schema", "$id", "id", "$comment",
     "$vocabulary", "$recursiveAnchor", "title", "description", "default", "example", "examples",
     "contentEncoding", "contentMediaType", "discriminator", "xml", "externalDocs", "x-mcp-header"})
 FIELDS = {"name", "type", "function", "strict", "title", "description", "annotations", "icons", "_meta", "execution",
@@ -53,15 +53,19 @@ def remaining(doc: Doc, index: int, document) -> list[dict]:
             for k, child in value.items() if isinstance(value, dict) else enumerate(value):
                 visit(child, path + (k,), value, k)
             return
+        was = {}
         origin = doc.origin.get(id(value)) if isinstance(value, (dict, list)) else None
         if origin is None and id(parent) in doc.origin:
             origin = f"{doc.origin[id(parent)]}/{escape(key)}"
         if origin is not None:
             original, exists = _lookup(document, origin)
-            if not exists or type(original) is not type(value) or (
-                    not isinstance(value, (str, dict, list)) and original != value):
+            replaced = type(original) is not type(value) or (
+                not isinstance(value, (dict, list)) and original != value)
+            if not exists or (replaced and isinstance(parent, list)):  # an index says little after a removal
                 origin = None
-        found.append({"pointer": pointer(path) or "/", "value": value, "original": origin})
+            elif replaced:
+                was = {"was": original}
+        found.append({"pointer": pointer(path) or "/", "value": value, "original": origin, **was})
 
     visit(doc.tools[index], (), None, None)
     return found
@@ -99,11 +103,11 @@ def _names(value):
 
 def _keyword(key: str, value):
     if key in SINGLE and isinstance(value, dict):
-        return redact_schema(value)
+        return _schema(value)
     if key in LISTS and isinstance(value, list):
-        return [redact_schema(child) for child in value]
+        return [_schema(child) for child in value]
     if key in MAPS and isinstance(value, dict):
-        return {name: _names(child) if key == "dependencies" and isinstance(child, list) else redact_schema(child)
+        return {name: _names(child) if key == "dependencies" and isinstance(child, list) else _schema(child)
                 for name, child in value.items()}
     if key == "required":
         return _names(value)
@@ -118,7 +122,7 @@ def _keyword(key: str, value):
             return [_keyword(key, v) for v in value]
         return value if isinstance(value, str) and value in JSON_TYPES else _data(value)
     keep = ((key in NUMBERS and isinstance(value, (int, float))) or (key in WORDS and isinstance(value, str))
-            or (key == "$ref" and isinstance(value, str) and value.startswith("#"))
+            or (key in REFS and isinstance(value, str) and value.startswith("#"))
             or (key == "$schema" and isinstance(value, str)
                 and re.fullmatch(r"https?://json-schema\.org/[a-z0-9/-]*#?", value)))
     return value if keep else _data(value)
@@ -135,8 +139,30 @@ def _redact_object(value: dict, known: set, rule) -> dict:
     return new
 
 
-def redact_schema(schema):
+def _schema(schema):
     return _redact_object(schema, KEYWORDS, _keyword) if isinstance(schema, dict) else _data(schema)
+
+
+def redact_schema(root):
+    """A redacted copy of a whole schema, in which every local reference still names the same place."""
+    new = _schema(root)
+    if not isinstance(root, dict):
+        return new
+    nodes = list(reachable(root))
+    direct = {id(node) for _, node in walk(root)}
+    # A `$ref` can lead below an unknown keyword, where everything was taken for data. Outer places first.
+    for path, node in sorted((n for n in nodes if id(n[1]) not in direct), key=lambda n: len(n[0])):
+        where = path_at(new, places(root, path))
+        if at(new, where) == _data(node):
+            at(new, where[:-1])[where[-1]] = _schema(node)
+    for path, node in nodes:
+        for key in REFS:
+            target = resolve(root, node[key]) if isinstance(node.get(key), str) else None
+            if target is not None:
+                moved = path_at(new, places(root, target))
+                if moved != target:
+                    at(new, path_at(new, places(root, path)))[key] = make_ref(moved)
+    return new
 
 
 def redact_tool(tool):
@@ -157,55 +183,125 @@ def redact_tool(tool):
     return _redact_object(tool, FIELDS | schemas, rule)
 
 
+def _schema_paths(tool) -> list[tuple]:
+    """Every place in a tool that `redact_tool` treats as a schema."""
+    path, base = schema_path(tool), body_path(tool)
+    if path == ():
+        return [()] if isinstance(tool, dict) else []
+    keys = {"outputSchema", path[-1]} if path else {"outputSchema"}
+    holders = {(), base} if base else {()}
+    return [(*holder, key) for holder in sorted(holders) for key in sorted(keys)
+            if isinstance(tool, dict) and isinstance(at(tool, holder).get(key), dict)]
+
+
+def _rename(holder: dict, names: dict) -> None:
+    items = [(names.get(key, key), value) for key, value in holder.items()]
+    holder.clear()
+    holder.update(items)
+
+
+def _anonymize_schema(root: dict) -> None:
+    nodes = [node for _, node in reachable(root)]
+    links = []
+    for node in nodes:
+        for key in REFS:
+            if isinstance(node.get(key), str) and node[key].startswith("#/"):
+                target = resolve(root, node[key])
+                links.append((node, key, None if target is None else places(root, target)))
+    properties: dict[str, str] = {}
+    definitions: dict[str, str] = {}
+    anchors: dict[str, str] = {}
+    unknown: dict[str, str] = {}
+
+    def new_name(names, old, form):
+        return names.setdefault(old, form.format(len(names) + 1))
+
+    for node in nodes:
+        rules = [node[k] for k in ("dependentRequired", "dependentSchemas", "dependencies")
+                 if isinstance(node.get(k), dict)]
+        holders = rules + ([node["properties"]] if isinstance(node.get("properties"), dict) else [])
+        lists = [v for v in (node.get("required"), *(v for rule in rules for v in rule.values()))
+                 if isinstance(v, list)]
+        for name in [n for names in holders + lists for n in names if isinstance(n, str)]:
+            new_name(properties, name, "prop_{}_")
+        for holder in holders:
+            _rename(holder, properties)
+        for names in lists:
+            names[:] = [properties[n] if isinstance(n, str) else n for n in names]
+        for key in DEFS:
+            if isinstance(node.get(key), dict):
+                for name in node[key]:
+                    new_name(definitions, name, "def_{}_")
+                _rename(node[key], definitions)
+        for key in ("$anchor", "$dynamicAnchor"):
+            if isinstance(node.get(key), str):
+                node[key] = new_name(anchors, node[key], "anchor_{}")
+        for key in REFS:
+            value = node.get(key)
+            if isinstance(value, str) and re.match("#[^/]", value):
+                node[key] = "#" + new_name(anchors, value[1:], "anchor_{}")
+    for node, key, position in links:
+        if position is not None:
+            node[key] = make_ref(path_at(root, position))
+        else:  # it names nothing in this schema; keep only the keywords in it
+            node[key] = "#/" + "/".join(t if t in KEYWORDS else new_name(unknown, t, "missing_{}")
+                                        for t in node[key].split("/")[1:])
+
+
 def anonymize(doc: Doc) -> Doc:
-    """Neutral names for tools, properties and definitions; equal tool names stay equal."""
-    def change(new: Doc):
-        names: dict[str, str] = {}
-        for tool in new.tools:
-            if isinstance(tool, dict) and tool_kind(tool) != "schema":
-                holder = at(tool, body_path(tool))
+    """Neutral names for tools, properties, definitions and anchors; equal names stay equal."""
+    new = doc.clone()
+    names: dict[str, str] = {}
+    for tool in new.tools:
+        if isinstance(tool, dict) and tool_kind(tool) != "schema":
+            for path in {(), body_path(tool) or ()}:
+                holder = at(tool, path)
                 if isinstance(holder.get("name"), str):
                     holder["name"] = names.setdefault(holder["name"], f"tool_{len(names) + 1}")
-        for root in new.schema_roots():
-            count = 0
-            for _, node in list(walk(at(new.tools, root))):
-                listed = [node.get("required")]
-                rules = [node[k] for k in ("dependentRequired", "dependentSchemas", "dependencies")
-                         if isinstance(node.get(k), dict)]
-                listed += [value for rule in rules for value in rule.values()]
-                properties = node.get("properties") if isinstance(node.get("properties"), dict) else {}
-                named = dict.fromkeys([*properties, *(n for rule in rules for n in rule),
-                                       *(n for names in listed if isinstance(names, list)
-                                         for n in names if isinstance(n, str))])
-                for name in named:
-                    count += 1
-                    rename_property(node, name, f"prop_{count}_")
-                for key in DEFS:
-                    if isinstance(node.get(key), dict):
-                        for number, name in enumerate(list(node[key]), 1):
-                            rename_key(node[key], name, f"def_{number}_")
-    return doc.edit(change)
+        for path in _schema_paths(tool):
+            _anonymize_schema(at(tool, path))
+    return new
 
 
 def shareable(reducer, oracle, anonymous: bool) -> dict:
     """The redacted form of a finding, and the verdict on it (None when it was not run)."""
     oracle.stage = "report"
 
-    def run(tools, label):
+    def result(names, tools, label):
         try:
-            return oracle.test(tools, f"{reducer.label}: {label}")
+            verdict = oracle.test(tools, f"{reducer.label}: {label}")
         except BudgetExhausted:
-            return None
+            return {"names": names, "verdict": None, "same_error": None, "tools": tools}
+        same = None
+        if verdict == REJECT:
+            own = _own_words([*tools, *reducer.doc.tools])
+            same = _error_words(oracle.last_output, own) == _error_words(reducer.output, own)
+        return {"names": names, "verdict": verdict, "same_error": same, "tools": tools}
 
     tools = [redact_tool(t) for t in reducer.doc.tools]
     if not anonymous:
-        return {"names": "kept", "verdict": run(tools, "redacted"), "tools": tools}
-    hidden = [redact_tool(t) for t in anonymize(reducer.doc).tools]
-    verdict = run(hidden, "redacted, names replaced")
+        return result("kept", tools, "redacted")
+    share = result("replaced", [redact_tool(t) for t in anonymize(reducer.doc).tools], "redacted, names replaced")
     # Names are shown only when a run proves that the failure needs them.
-    if verdict in (ACCEPT, OTHER) and run(tools, "redacted, names kept") == REJECT:
-        return {"names": "needed", "verdict": REJECT, "tools": tools}
-    return {"names": "replaced", "verdict": verdict, "tools": hidden}
+    if share["verdict"] in (ACCEPT, OTHER):
+        kept = result("needed", tools, "redacted, names kept")
+        if kept["verdict"] == REJECT:
+            return kept
+    return share
+
+
+def _own_words(value) -> set[str]:
+    """The names and values in some tools, which redaction replaces and an error text may repeat."""
+    if isinstance(value, str):
+        return {value} - KEYWORDS - JSON_TYPES - {""}
+    parts = [*value, *value.values()] if isinstance(value, dict) else value if isinstance(value, list) else []
+    return set().union(*map(_own_words, parts))
+
+
+def _error_words(output: str, own: set[str]) -> list[str]:
+    for word in sorted(own, key=len, reverse=True):
+        output = re.sub(rf"(?<!\w){re.escape(word)}(?!\w)", " ", output)
+    return output.split()
 
 
 # -- text -----------------------------------------------------------------
@@ -217,6 +313,11 @@ def _pretty(value) -> str:
 def _excerpt(output: str, limit: int = 300) -> str:
     text = " ".join(output.split())
     return text if len(text) <= limit else text[:limit] + " [...]"
+
+
+def _short(value) -> str:
+    value = json.dumps(value, ensure_ascii=False)
+    return value if len(value) <= LONG else value[:LONG] + "[...]"
 
 
 def describe(finding: dict) -> str:
@@ -268,7 +369,8 @@ def text(result: dict) -> str:
         add("")
         add(f"Combination {number}: {describe(item)}")
         for tool in item["members"]:
-            add(f"  - {tool['name']}  ({tool['pointer']})")
+            add(f"  - {tool['name']}  ({tool['pointer']})"
+                + (f", tested under the name {tool['tested_as']}" if "tested_as" in tool else ""))
         if item["set_aside"]:
             add(f"  set aside to go on: {', '.join(t['name'] for t in item['set_aside'])}")
         if item["output"]:
@@ -317,9 +419,9 @@ def _reduced(add, item: dict) -> None:
             "or run again with --expect.")
     add("  what remains, and where it is in your catalog:")
     for leaf in item["remaining"]:
-        value = json.dumps(leaf["value"], ensure_ascii=False)
-        value = value if len(value) <= LONG else value[:LONG] + "[...]"
-        add(f"    {leaf['pointer']} = {value}" + (f"   <- {leaf['original']}" if leaf["original"] else ""))
+        add(f"    {leaf['pointer']} = {_short(leaf['value'])}"
+            + (f"   <- {leaf['original']}" if leaf["original"] else "")
+            + (f" (was {_short(leaf['was'])})" if "was" in leaf else ""))
     if item["missing"]:
         add("  Something is missing: with a plain object schema instead of the empty one, it is accepted.")
 
@@ -363,6 +465,11 @@ def markdown(result: dict, include_output: bool = False) -> str:
                 _fence(add, item["reduced_output"].strip()[:2000], "text")
         if not share:
             continue
+        if share["tools"] is None:
+            add("")
+            add("The reduced form is left out, because an error stopped its redaction"
+                + (" (not anonymized)." if hidden else "."))
+            continue
         add("")
         add(f"Reduced form ({_state(item)}):")
         add("")
@@ -377,6 +484,9 @@ def markdown(result: dict, include_output: bool = False) -> str:
              OTHER: "**This redacted form is rejected with another error** than the one searched for.",
              UNDECIDED: "The test of this redacted form was undecided.",
              None: "This redacted form was not tested."}[share["verdict"]])
+        if share["same_error"] is False:
+            add("")
+            add("**Its error text differs from the one before redaction**, so it may be another failure.")
         if _changed_error(item):
             add("")
             add("The error text changed during the reduction, so check that this is the same failure.")
