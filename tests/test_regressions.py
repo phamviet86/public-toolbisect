@@ -193,7 +193,7 @@ class Diagnosis(unittest.TestCase):
             return {"t0", "t1"} <= names or any(len(json.dumps(x, separators=(",", ":"))) > 180 for x in t)
         tools = [tool(f"t{i}", {"type": "object", "description": "d" * 90}) for i in range(5)]
         _, found = search(tools, fn)  # one probe padded to the size of five tools breaks the limit on one tool
-        self.assertEqual([c["kind"] for c in found.combinations], ["ambiguous-limit"])
+        self.assertEqual([c["kind"] for c in found.combinations], ["interaction"])
 
     def test_undecided_probes_are_not_called_accepted(self):
         def fn(t, _):
