@@ -226,6 +226,9 @@ def text(result: dict) -> str:
         add("")
         add("Undecided on their own (timeout, skip code, or another error): "
             + ", ".join(t["name"] for t in result["unresolved"]))
+    if result["undecided"]:
+        add("")
+        add(f"Note: {result['undecided']} candidate(s) were undecided. The reduction treats those as not failing.")
     if result["unstable"]:
         add("")
         add(f"Warning: {result['unstable']} candidate(s) gave different verdicts when repeated.")
