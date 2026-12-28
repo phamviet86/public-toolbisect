@@ -55,6 +55,32 @@ Python 3.10 or newer. No other dependencies.
 pip install git+https://github.com/phamviet86/public-toolbisect
 ```
 
+Or run it without installing, with [uv](https://docs.astral.sh/uv/):
+
+```sh
+uvx --from git+https://github.com/phamviet86/public-toolbisect toolbisect --help
+```
+
+## Set up for AI agents
+
+toolbisect is a debugging tool for occasional use, so a project needs no dependency on it. One line in the project's instruction file is enough, and it works on every machine that has `uv`.
+
+Give your agent the link to this repository and ask it to set up toolbisect in your project.
+
+If you are the agent and the user asked for this:
+
+1. Check that `uvx --version` works. If it does not, ask the user before you install `uv`.
+2. Run the command from the line below with `--version` in place of the subcommand. Expect `toolbisect 0.1.2`.
+3. Add this line to the instruction file that the project already uses, such as `CLAUDE.md` or `AGENTS.md`, unless it already mentions toolbisect:
+
+   ```markdown
+   - When a request with many tools is rejected and the error does not name the tool, or all tools of an MCP server disappear without an error, find the cause with toolbisect: `uvx --from git+https://github.com/phamviet86/public-toolbisect@eb8116e toolbisect`. First read <https://raw.githubusercontent.com/phamviet86/public-toolbisect/eb8116e/skills/toolbisect/SKILL.md>. Ask the user before a test command calls a paid API.
+   ```
+
+4. Show the user the line you added.
+
+The line names a fixed commit, so every machine runs the same version. To update, replace the commit in both places.
+
 ## Quick start
 
 1. Get the catalog. For a stdio MCP server:
