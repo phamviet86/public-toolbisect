@@ -9,11 +9,14 @@ Use it when the failure goes away without tools and the error does not say which
 
 ## Steps
 
-1. Check that `toolbisect --version` works. If not, ask before you run `pip install git+https://github.com/phamviet86/public-toolbisect`.
+1. Choose how to call it, and use that form wherever a step says `toolbisect`:
+   - the command in the project's instruction file (`CLAUDE.md`, `AGENTS.md`), when there is one
+   - `toolbisect`, when `toolbisect --version` works
+   - `uvx --from git+https://github.com/phamviet86/public-toolbisect toolbisect`, which needs [uv](https://docs.astral.sh/uv/) and installs nothing permanently. Ask the user before the first run, because it downloads and runs code.
 2. Get the catalog as a JSON file:
    - from a stdio MCP server: `toolbisect fetch -o tools.json -- <server command>` (this starts the server; it calls no tool)
    - or save the `tools` array of the failing request.
-3. Write a test command that takes the path of a catalog: exit 0 accepted, 1 rejected, 125 undecided. Print the error. Return 125 for rate limits, authentication errors, server errors and network errors. Start from the scripts in the repository's `examples/` folder: `http_endpoint.py`, `check_json_schema.py`, `silent_drop.py`.
+3. Write a test command that takes the path of a catalog: exit 0 accepted, 1 rejected, 125 undecided. Print the error. Return 125 for rate limits, authentication errors, server errors and network errors. Start from the scripts in the repository's `examples/` folder: `http_endpoint.py`, `check_json_schema.py`, `silent_drop.py`. They are not part of the installed package: clone <https://github.com/phamviet86/public-toolbisect> into a temporary folder to get them.
 4. Run the test command once on the full catalog and once on a catalog with one simple tool. It must reject the first and accept the second.
 5. Run `toolbisect run tools.json --json --out result --max-calls 100 -- <command> {file}`. Add `--expect '<regex>'` with a stable part of the error when the error text is specific.
 6. Read the exit code: 0 finished, 3 not reproduced, 4 incomplete. After 4, run the same command again with the same `--max-calls` to continue; finished calls come from the cache.
